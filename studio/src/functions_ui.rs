@@ -4,6 +4,7 @@
 use crate::debug::{self, Category, Verdict};
 use crate::{open_path, App, Page, ACCENT, BAD, DIM, OK};
 use eframe::egui::{self, Color32, RichText};
+use std::path::PathBuf;
 
 const WARN: Color32 = Color32::from_rgb(235, 185, 90);
 
@@ -446,6 +447,19 @@ impl App {
         let busy = self.job.running();
         let mut action: Option<(&'static str, bool)> = None;
         egui::Grid::new("sym_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label(RichText::new("Find every function").strong());
+            ui.vertical(|ui| {
+                ui.label(RichText::new("decomp-toolkit's full analysis of main.dol, as dtk-template does it: every function boundary, data objects and strings. Code it misses is added as functions so 100% of the code is covered, then the SDK signatures name what they can. The old symbols.txt is backed up.").color(DIM));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Generate symbols.txt").strong().color(ACCENT))).clicked() {
+                        action = Some(("generate", false));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Coverage")).on_hover_text("How much of the code belongs to a function, and how many functions have real names").clicked() {
+                        action = Some(("coverage", true));
+                    }
+                });
+            });
+            ui.end_row();
             ui.label(RichText::new("SDK signatures").strong());
             ui.vertical(|ui| {
                 ui.label(RichText::new(format!("{} functions: {}", sigs.len(), sets.join(", "))).color(DIM));
@@ -525,12 +539,15 @@ impl App {
                 self.fx.reload_symbols = true;
             }
             let g = game.clone();
+            let dec_out = PathBuf::from(self.settings.dec_out.trim());
             self.start(ctx, &format!("Symbols {}", g.id), move |c| {
                 let r = match what {
                     "sig" => symmatch::run_signatures(&root, &g, dry),
                     "ref" => symmatch::run_reference(&g, reference.as_ref().ok_or("pick a game")?, dry),
                     "import" => symmatch::run_import(&g, file.as_deref().unwrap(), dry),
                     "learn" => symmatch::run_learn(&root, &g).map(|m| (Vec::new(), m)),
+                    "generate" => symmatch::generate(c, &root, &g, &dec_out).map(|m| (Vec::new(), m)),
+                    "coverage" => symmatch::coverage_text(&g).map(|m| (Vec::new(), m)),
                     _ => symmatch::undo(&g.dir.join("symbols.txt")).map(|b| (Vec::new(), format!("Restored symbols.txt from {}", b.display()))),
                 }?;
                 c.log(&r.1);

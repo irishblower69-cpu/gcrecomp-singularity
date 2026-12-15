@@ -156,6 +156,8 @@ same names. A backup is kept, and `symbols undo` restores it.
 | Command | What it does |
 |---|---|
 | `debug <ID> symbols` | counts of named / generic functions and the signature sets available |
+| `debug <ID> symbols generate` | `symbols.txt` the dtk-template way: decomp-toolkit's full analysis of `main.dol` (every function boundary, data objects and strings) in `<dec>\<ID>-decomp`. Code it misses is added as `fn_` functions so 100% of the code is covered, then the SDK signatures name what they can. The old file is backed up |
+| `debug <ID> symbols coverage` | the share of code covered by functions and the share of functions with real names, plus the first gaps |
 | `debug <ID> symbols match [dry]` | fingerprint every function and match it against the built-in SDK signatures plus `<studio>\signatures\*.sig`, then spread names along the call graph |
 | `debug <ID> symbols match from=<ID2> [dry]` | the same against another library game with names (another region, revision or demo, or a game on the same engine) |
 | `debug <ID> symbols import <file> [dry]` | names by address from a CodeWarrior/Dolphin `.map`, a Ghidra/IDA function CSV, or a decomp-toolkit `symbols.txt` for this exact DOL |
@@ -174,6 +176,11 @@ How matching works:
 - **Built-in set:** the Dolphin SDK, MSL, TRK, the PPC runtime and zlib, learned from Gauntlet:
   Dark Legacy (888 functions). Games on a newer SDK match less of it. Learn a named game with
   a newer SDK to add more.
+
+Imported names are cleaned into identifiers, so `cPlayer::PostPhysicsUpdate(void)` becomes
+`cPlayer__PostPhysicsUpdate`. decomp-toolkit always finds every function boundary. Real names
+for all of them need a map, a decomp project or a named copy of the game; signatures only cover
+library code.
 
 Recompile after naming.
 

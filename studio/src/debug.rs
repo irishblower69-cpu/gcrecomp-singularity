@@ -1045,7 +1045,7 @@ pub fn cli(root: &Path, rec_out: &Path, dec_out: &Path, args: &[String]) -> i32 
     let cmd = pos.get(1).copied().unwrap_or("summary");
     let rest = &pos[pos.len().min(2)..];
     if cmd == "symbols" {
-        return crate::symmatch::cli(root, &games, game, rest);
+        return crate::symmatch::cli(root, &dec, &games, game, rest);
     }
     if cmd == "switches" {
         out(json!(SWITCHES.iter().map(|(k, v, d)| json!({ "name": k, "value": v, "what": d })).collect::<Vec<_>>()));
@@ -1219,6 +1219,8 @@ fn help_json(games: &[Game]) -> Value {
             "symbols [status]": "how many functions have real names, and the signature sets available",
             "symbols match [from=<ID>] [dry]": "name generic fn_ functions: by masked-instruction fingerprints against the built-in SDK signatures (+ <studio>\\signatures\\*.sig), or against another library game with names (other region/revision/same engine); names spread along the call graph. Writes symbols.txt (backup kept)",
             "symbols import <file.map|file.csv|symbols.txt> [dry]": "names from a CodeWarrior/Dolphin map, Ghidra/IDA CSV or decomp-toolkit symbols.txt for this DOL",
+            "symbols generate": "symbols.txt the dtk-template way: decomp-toolkit's full analysis of main.dol (every function boundary, data objects, strings) in <dec>\\<ID>-decomp, code it missed added as functions so 100% of the code is covered, then SDK names (old symbols.txt backed up)",
+            "symbols coverage": "how much of the code is covered by functions and how many have real names; lists gaps",
             "symbols learn": "save this game's named functions as <studio>\\signatures\\<ID>.sig for matching other games",
             "symbols undo": "restore symbols.txt from before the last match/import",
             "tools run [seconds=30] [func=<name|addr>] [hit=1] [state] [dump] [watch] [ring=2000] [mem=addr:len:r|w|rw,...] [strict=0|1|stop] [sdk] [mmio] [threads] [gx=frame:count] [markers] [skip=name[=r3],...] [record] [play=<.gcin|.dtm>] [autopress=...] [NAME=VALUE ...]": "run with the runtime debug tools (CPU state before/after with paired singles and GQRs, call ring, stack backtraces, memory watchpoints, guard checks, missing indirect targets, SDK call log, MMIO monitor, thread/interrupt log with deadlock detection, GX FIFO dump + TEV/texture state, snapshots, overrides, input record/replay); returns a summary",

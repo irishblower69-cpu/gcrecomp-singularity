@@ -218,7 +218,10 @@ pub fn decompile(
         let mut yml = format!(
             "# decomp-toolkit project config written by GCRecomp Studio.\n\
              object: orig/{id}/sys/main.dol\nhash: {sha1}\n\
-             symbols: config/{id}/symbols.txt\n"
+             symbols: config/{id}/symbols.txt\n\
+             # Full analysis (as dtk-template): every function boundary, data\n\
+             # objects and strings, and gaps between them filled.\n\
+             quick_analysis: false\ndetect_objects: true\ndetect_strings: true\nfill_gaps: true\n"
         );
         if cfg_dir.join("splits.txt").exists() || input.symbols.is_none() {
             yml += &format!("splits: config/{id}/splits.txt\n");

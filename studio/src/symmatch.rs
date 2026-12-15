@@ -75,15 +75,10 @@ pub fn parse_symbols_txt(text: &str) -> Vec<Sym> {
 /// `[offset] size address [align] name` under a `.text section layout`
 /// heading; Dolphin's own export may omit the offset/align columns).
 pub fn parse_map(text: &str) -> Vec<Sym> {
-    let mut v: Vec<Sym> = crate::library::parse_cw_map(text)
-        .into_iter()
-        .map(|(addr, size, name)| Sym { addr, size, name })
-        .collect();
-    if !v.is_empty() {
-        return v;
-    }
-    // Dolphin: "80003100 00000040 80003100 0 name" or "80003100 00000040 name".
-    let mut code = true;
+    // CodeWarrior "  000139f8 0000c8 800191b8  4 DVDOpen \tdvd.a dvdfs.c",
+    // Dolphin "80003100 00000040 80003100 0 name" or "80003100 00000040 name".
+    let mut v = Vec::new();
+    let mut code = !text.contains("section layout");
     for l in text.lines() {
         let t = l.trim();
         if let Some(sec) = t.strip_suffix(" section layout") {
@@ -94,7 +89,7 @@ pub fn parse_map(text: &str) -> Vec<Sym> {
             continue;
         }
         let w: Vec<&str> = t.split_whitespace().collect();
-        let nums = w.iter().take_while(|x| u32::from_str_radix(x, 16).is_ok()).count();
+        let nums = w.iter().take(4).take_while(|x| u32::from_str_radix(x, 16).is_ok()).count();
         if nums < 2 || nums >= w.len() {
             continue;
         }
@@ -103,9 +98,17 @@ pub fn parse_map(text: &str) -> Vec<Sym> {
             2 => (vals[0], vals[1]),
             _ => (vals.iter().copied().find(|a| *a >= 0x8000_0000).unwrap_or(vals[0]), vals[1]),
         };
-        let name = w[nums..].join(" ");
-        let name = name.split_whitespace().next().unwrap_or("").to_string();
-        if addr >= 0x8000_0000 && size > 0 && !name.starts_with('.') && !name.starts_with('@') {
+        // The rest of the line up to a tab (demangled names have spaces).
+        let mut rest = t;
+        for _ in 0..nums {
+            rest = rest.trim_start();
+            rest = &rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..];
+        }
+        let rest = rest.trim_start_matches(' ');
+        let name = rest.split('\t').next().unwrap_or("").trim().to_string();
+        if addr >= 0x8000_0000 && size > 0 && !name.is_empty() && !name.starts_with('.') && !name.starts_with('@')
+            && !name.contains(['=', ';'])
+        {
             v.push(Sym { addr, size, name });
         }
     }
@@ -545,9 +548,21 @@ pub fn match_imported(targets: &[Sym], imported: &[Sym]) -> Vec<Rename> {
 
 // ------------------------------------------------------------ symbols.txt --
 
-/// Characters the recompiler and the linker accept in a name.
-fn clean(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_graphic() && !"=;/".contains(c) { c } else { '_' }).collect()
+/// A name as an identifier: demangled C++ (`Foo::Bar(int, float)`) loses its
+/// argument list and `::` becomes `__`; anything else not [A-Za-z0-9_] is `_`.
+pub fn clean(name: &str) -> String {
+    let base = name.split('(').next().unwrap_or(name).trim();
+    let base = if base.is_empty() { name } else { base };
+    let mut out = String::new();
+    for c in base.replace("::", "__").chars() {
+        out.push(if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' });
+    }
+    let out = out.trim_end_matches('_').to_string();
+    match out.chars().next() {
+        None => "fn".into(),
+        Some(c) if c.is_ascii_digit() => format!("fn_{out}"),
+        _ => out,
+    }
 }
 
 /// Apply renames to the game's symbols.txt (backup first). Returns the backup path.
@@ -674,6 +689,7 @@ pub fn run_import(g: &Game, file: &Path, dry: bool) -> Result<(Vec<Rename>, Stri
             imp.len()
         ));
     }
+    let imp: Vec<Sym> = imp.into_iter().map(|s| Sym { name: clean(&s.name), ..s }).collect();
     let r = match_imported(&syms, &imp);
     let mut msg = format!("{} from {} ({kind}, {} functions): {} names.", g.id, file.display(), imp.len(), r.len());
     if !dry && !r.is_empty() {
@@ -692,6 +708,153 @@ pub fn run_learn(root: &Path, g: &Game) -> Result<String, String> {
     let p = dir.join(format!("{}.sig", g.id));
     fs::write(&p, sigs_to_text(&sigs, &format!("{} {}", g.id, g.title))).map_err(|e| e.to_string())?;
     Ok(format!("Learned {} named functions of {} into {}", sigs.len(), g.id, p.display()))
+}
+
+/// How much of the DOL's code belongs to a known function: (covered bytes,
+/// code bytes, gaps). Zero words (alignment padding) don't count as code.
+pub fn coverage(dol: &Dol, syms: &[Sym]) -> (u64, u64, Vec<(u32, u32)>) {
+    let mut v: Vec<&Sym> = syms.iter().filter(|s| s.size > 0).collect();
+    v.sort_by_key(|s| s.addr);
+    let (mut covered, mut code) = (0u64, 0u64);
+    let mut gaps = Vec::new();
+    for &(start, _, size) in &dol.text {
+        let end = start + size;
+        let mut gap: Option<u32> = None;
+        let mut i = v.partition_point(|s| s.addr + s.size <= start);
+        let mut a = start;
+        while a < end {
+            while i < v.len() && v[i].addr + v[i].size <= a {
+                i += 1;
+            }
+            let inside = i < v.len() && v[i].addr <= a;
+            let w = dol.word(a).unwrap_or(0);
+            if w != 0 {
+                code += 4;
+                if inside {
+                    covered += 4;
+                }
+            }
+            if inside {
+                if let Some(g) = gap.take() {
+                    gaps.push((g, a));
+                }
+                a = (v[i].addr + v[i].size).min(end);
+                continue;
+            }
+            if w != 0 && gap.is_none() {
+                gap = Some(a);
+            }
+            a += 4;
+        }
+        if let Some(g) = gap {
+            gaps.push((g, end));
+        }
+    }
+    // Inside a function, count the zero words too (they are its code).
+    (covered.min(code), code, gaps)
+}
+
+/// Add a `fn_<addr>` function for every piece of code no symbol covers.
+/// Trailing zero words of a gap (padding) are left out. Returns how many.
+pub fn fill_gaps(dol: &Dol, symbols: &Path) -> Result<usize, String> {
+    let text = fs::read_to_string(symbols).map_err(|e| format!("{}: {e}", symbols.display()))?;
+    let syms = parse_symbols_txt(&text);
+    let (_, _, gaps) = coverage(dol, &syms);
+    let init = dol.text.first().map(|t| (t.0, t.0 + t.2));
+    let mut add = String::new();
+    let mut n = 0;
+    for (s, mut e) in gaps {
+        while e > s && dol.word(e - 4) == Some(0) {
+            e -= 4;
+        }
+        if e <= s {
+            continue;
+        }
+        let sec = if init.is_some_and(|(a, b)| s >= a && s < b) && dol.text.len() > 1 { ".init" } else { ".text" };
+        add += &format!("fn_{s:08X} = {sec}:0x{s:08X}; // type:function size:0x{:X} scope:global\n", e - s);
+        n += 1;
+    }
+    if n > 0 {
+        let mut t = text;
+        if !t.ends_with('\n') {
+            t.push('\n');
+        }
+        fs::write(symbols, t + &add).map_err(|e| e.to_string())?;
+    }
+    Ok(n)
+}
+
+/// symbols.txt for a game from scratch or brought up to date, the way
+/// dtk-template does it: decomp-toolkit's full analysis of main.dol (every
+/// function boundary, data objects, strings) in `<dec_out>\<ID>-decomp`, any
+/// code it left out added as functions so 100% of the code is covered, then
+/// the SDK signatures for real names.
+pub fn generate(ctx: &crate::jobs::Ctx, root: &Path, g: &Game, dec_out: &Path) -> Result<String, String> {
+    let lib_sym = g.dir.join("symbols.txt");
+    let dol = Dol::load(&g.dol())?;
+    let before = fs::read_to_string(&lib_sym).map(|t| parse_symbols_txt(&t)).unwrap_or_default();
+    let input = crate::ops::Input::from_game(g);
+    let o = crate::ops::DecompileOptions { asm: true, c: false, feed_library: false };
+    crate::ops::decompile(ctx, root, &input, dec_out, &o)?;
+    let out = dec_out.join(format!("{}-decomp", g.id)).join("config").join(&g.id);
+    let gen = out.join("symbols.txt");
+    let after = parse_symbols_txt(&fs::read_to_string(&gen).map_err(|e| format!("{}: {e}", gen.display()))?);
+    if after.len() < before.len() {
+        return Err(format!(
+            "decomp-toolkit found {} functions, fewer than the {} already in symbols.txt; kept the old file",
+            after.len(),
+            before.len()
+        ));
+    }
+    if lib_sym.is_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        fs::copy(&lib_sym, lib_sym.with_file_name(format!("symbols.txt.bak-{stamp}"))).map_err(|e| e.to_string())?;
+    }
+    fs::copy(&gen, &lib_sym).map_err(|e| e.to_string())?;
+    if out.join("splits.txt").is_file() {
+        let _ = fs::copy(out.join("splits.txt"), g.dir.join("splits.txt"));
+    }
+    if g.symbols_from.is_empty() || g.symbols.is_none() {
+        crate::library::set_symbols(g, &lib_sym, "Decompile (decomp-toolkit)")?;
+    }
+    let filled = fill_gaps(&dol, &lib_sym)?;
+    let syms = parse_symbols_txt(&fs::read_to_string(&lib_sym).unwrap_or_default());
+    let (cov, code, gaps) = coverage(&dol, &syms);
+    let pct = if code > 0 { cov as f64 * 100.0 / code as f64 } else { 0.0 };
+    let mut msg = format!(
+        "{}: decomp-toolkit full analysis: {} functions (was {}), {filled} gaps added as functions; code covered {pct:.2}% ({} gaps left).",
+        g.id,
+        syms.len(),
+        before.len(),
+        gaps.len()
+    );
+    ctx.log(&msg);
+    let (r, m) = run_signatures(root, g, false)?;
+    let named = syms.iter().filter(|s| !is_generic(&s.name)).count() + r.len();
+    msg += &format!(" {m} Real names: {named} of {}.", syms.len());
+    ctx.log(&msg);
+    Ok(msg)
+}
+
+/// One line on function coverage and naming, with the first gaps.
+pub fn coverage_text(g: &Game) -> Result<String, String> {
+    let (dol, syms, _) = game_syms(g)?;
+    let (cov, code, gaps) = coverage(&dol, &syms);
+    let named = syms.iter().filter(|s| !is_generic(&s.name)).count();
+    let gl: Vec<String> = gaps.iter().take(50).map(|(a, b)| format!("{a:08X}-{b:08X}")).collect();
+    Ok(format!(
+        "{}: {} functions, {named} with real names ({:.1}%); code covered by functions {:.2}% ({cov} of {code} bytes), {} gaps{}{}",
+        g.id,
+        syms.len(),
+        named as f64 * 100.0 / syms.len().max(1) as f64,
+        cov as f64 * 100.0 / code.max(1) as f64,
+        gaps.len(),
+        if gl.is_empty() { "" } else { ": " },
+        gl.join(" ")
+    ))
 }
 
 /// Units of splits.txt that are libraries, not game code.
@@ -734,7 +897,7 @@ pub fn renames_json(r: &[Rename], limit: usize) -> Value {
 }
 
 /// `debug <ID> symbols ...` (JSON out).
-pub fn cli(root: &Path, games: &[Game], g: &Game, rest: &[&str]) -> i32 {
+pub fn cli(root: &Path, dec_out: &Path, games: &[Game], g: &Game, rest: &[&str]) -> i32 {
     let out = |v: Value| println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     let dry = rest.iter().any(|r| *r == "dry");
     let kv = |k: &str| rest.iter().find_map(|r| r.strip_prefix(&format!("{k}=")[..]).map(str::to_string));
@@ -766,12 +929,18 @@ pub fn cli(root: &Path, games: &[Game], g: &Game, rest: &[&str]) -> i32 {
             None => Err("give a .map, .csv or symbols.txt path".into()),
         },
         "learn" => run_learn(root, g).map(|m| (Vec::new(), m)),
+        "generate" => {
+            let c = crate::jobs::Ctx::default();
+            c.echo_stderr();
+            generate(&c, root, g, dec_out).map(|m| (Vec::new(), m))
+        }
+        "coverage" => coverage_text(g).map(|m| (Vec::new(), m)),
         "undo" => undo(&g.dir.join("symbols.txt")).map(|b| (Vec::new(), format!("Restored {}", b.display()))),
         "buildsdk" => match rest.get(1) {
             Some(f) => build_builtin(g, Path::new(f)).map(|m| (Vec::new(), m)),
             None => Err("give the output .sig path".into()),
         },
-        other => Err(format!("unknown symbols command {other}: status, match [from=<ID>] [dry], import <file> [dry], learn, undo")),
+        other => Err(format!("unknown symbols command {other}: status, coverage, generate, match [from=<ID>] [dry], import <file> [dry], learn, undo")),
     };
     match res {
         Ok((r, msg)) => {
@@ -800,6 +969,11 @@ mod tests {
         assert_eq!(c[0], Sym { addr: 0x80100000, size: 64, name: "OSReport".into() });
         let i = parse_csv("Function name,Address,Length\nmain,0x80005000,0x20\n");
         assert_eq!(i[0].size, 0x20);
+        assert_eq!(clean("cPlayer::PostPhysicsUpdate(void)"), "cPlayer__PostPhysicsUpdate");
+        assert_eq!(clean("nw4hbm::ut::TextWriterBase<w>::GetCharSpace(void)"), "nw4hbm__ut__TextWriterBase_w___GetCharSpace");
+        assert_eq!(clean("__OSInit"), "__OSInit");
+        let m = parse_map(".text section layout\n80003100 00000040 80003100 0 Foo::Bar(unsigned int)\tfoo.o\n");
+        assert_eq!(m[0].name, "Foo::Bar(unsigned int)");
     }
 
     #[test]
