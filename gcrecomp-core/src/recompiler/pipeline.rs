@@ -154,6 +154,10 @@ impl RecompilationPipeline {
             Self::naive_function_discovery(dol_file.entry_point, &instructions)
         };
 
+        let stubs = Self::drop_data_branch_stubs(&mut ghidra_analysis, dol_file);
+        if stubs > 0 {
+            log::info!("Dropped {stubs} branch stubs that point at data (export table entries, not code)");
+        }
         let mid = Self::add_mid_function_entries(&mut ghidra_analysis, &instructions);
         log::info!("Added {mid} mid-function call entries (e.g. _savefpr_NN/_restfpr_NN)");
 
@@ -880,9 +884,19 @@ impl RecompilationPipeline {
     /// Function boundaries from a decomp-toolkit `symbols.txt`
     /// (`name = .text:0x80003100; // type:function size:0x24 ...`).
     /// Returns `None` if the file can't be read or lists no functions.
+    /// Several files can be given, separated by `;` (symbols.txt plus the
+    /// extra functions a decompile found, `c\new_functions.txt`).
     pub fn symbol_function_discovery(path: &str) -> Option<GhidraAnalysis> {
         use crate::recompiler::ghidra::FunctionInfo;
-        let text = std::fs::read_to_string(path).ok()?;
+        let text: String = path
+            .split(';')
+            .filter(|p| !p.trim().is_empty())
+            .filter_map(|p| std::fs::read_to_string(p.trim()).ok())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            return None;
+        }
         let mut functions: Vec<FunctionInfo> = Vec::new();
         for line in text.lines() {
             if !line.contains("type:function") {
@@ -921,6 +935,40 @@ impl RecompilationPipeline {
             decompiled_code: std::collections::HashMap::new(),
             instructions: std::collections::HashMap::new(),
         })
+    }
+
+    /// One-instruction "functions" that are only `b X` with X outside every
+    /// code section are not code: linkers put tables of them at the end of
+    /// .text (an export table; each entry encodes the address of an exported
+    /// variable). Recompiled, they would "call" a data address. Returns how
+    /// many were dropped.
+    fn drop_data_branch_stubs(analysis: &mut GhidraAnalysis, dol: &DolFile) -> usize {
+        let word = |a: u32| {
+            dol.text_sections.iter().find_map(|s| {
+                let off = a.checked_sub(s.address)? as usize;
+                let b = s.data.get(off..off + 4)?;
+                Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            })
+        };
+        let in_code = |a: u32| {
+            dol.text_sections
+                .iter()
+                .any(|s| a >= s.address && a < s.address + s.data.len() as u32)
+        };
+        let before = analysis.functions.len();
+        analysis.functions.retain(|f| {
+            if f.size != 4 {
+                return true;
+            }
+            match word(f.address) {
+                Some(w) if w >> 26 == 18 && w & 3 == 0 => {
+                    let disp = ((w & 0x03FF_FFFC) as i32) << 6 >> 6;
+                    in_code(f.address.wrapping_add(disp as u32))
+                }
+                _ => true,
+            }
+        });
+        before - analysis.functions.len()
     }
 
     /// Give every `bl` target that lands inside a function (not at its start) its
@@ -1180,6 +1228,45 @@ mod tests {
             .enumerate()
             .map(|(i, &w)| Instruction::decode(w, base + (i as u32) * 4).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn branch_stubs_into_data_are_not_functions() {
+        use crate::recompiler::ghidra::FunctionInfo;
+        use crate::recompiler::parser::Section;
+        // .text at 0x80003000: a real function, a stub to it, a stub to .data.
+        let mut text = vec![0u8; 0x20];
+        text[0..4].copy_from_slice(&0x4E80_0020u32.to_be_bytes()); // blr
+        let b = |from: u32, to: u32| 0x4800_0000u32 | (to.wrapping_sub(from) & 0x03FF_FFFC);
+        text[8..12].copy_from_slice(&b(0x8000_3008, 0x8000_3000).to_be_bytes());
+        text[12..16].copy_from_slice(&b(0x8000_300C, 0x8020_0000).to_be_bytes());
+        let dol = DolFile {
+            text_sections: vec![Section { offset: 0, address: 0x8000_3000, size: 0x20, data: text, executable: true }],
+            data_sections: vec![Section { offset: 0, address: 0x8020_0000, size: 0x10, data: vec![0; 0x10], executable: false }],
+            bss_address: 0,
+            bss_size: 0,
+            entry_point: 0x8000_3000,
+            path: String::new(),
+        };
+        let f = |address: u32| FunctionInfo {
+            address,
+            name: format!("fn_{address:08X}"),
+            size: 4,
+            calling_convention: "default".into(),
+            parameters: vec![],
+            return_type: None,
+            local_variables: vec![],
+            basic_blocks: vec![],
+        };
+        let mut a = GhidraAnalysis {
+            functions: vec![f(0x8000_3000), f(0x8000_3008), f(0x8000_300C)],
+            symbols: vec![],
+            decompiled_code: HashMap::new(),
+            instructions: HashMap::new(),
+        };
+        assert_eq!(RecompilationPipeline::drop_data_branch_stubs(&mut a, &dol), 1);
+        let left: Vec<u32> = a.functions.iter().map(|f| f.address).collect();
+        assert_eq!(left, vec![0x8000_3000, 0x8000_3008]);
     }
 
     #[test]

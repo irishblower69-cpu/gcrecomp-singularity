@@ -815,6 +815,8 @@ fn decomp_readme(id: &str) -> String {
          c/functions.csv            address, name and size of every function\r\n\
          c/new_functions.txt        functions Ghidra found that symbols.txt lacks (symbols.txt format)\r\n\
          c/quality.txt              decompile problem counts (bad instructions, unaff_, ...)\r\n\
+         c/export_table.txt         branch stubs (b X): thunks, and export entries that hold a data address\r\n\
+         c/derived_signatures.txt   return types derived from callers (64-bit r3:r4, float f1)\r\n\
          ghidra/disk_symbols.txt    symbol maps found on disk (disc .map files, Dolphin Maps), applied\r\n\r\n\
          Rename functions in symbols.txt and run Decompile again to regenerate the\r\n\
          assembly with the new names; the recompiler uses symbols.txt too.\r\n\
@@ -954,7 +956,20 @@ pub fn recompile(
         .arg(&lib_rs)
         .current_dir(&dir);
     if let Some(s) = &o.symbols {
-        cmd.env("GCRECOMP_SYMBOLS", s);
+        // Functions the decompile found beyond symbols.txt (Ghidra's
+        // c\new_functions.txt) are recompiled too.
+        let extra = out.join(format!("{}-decomp", input.id)).join("c/new_functions.txt");
+        let mut list = s.display().to_string();
+        if extra.is_file() {
+            let n = fs::read_to_string(&extra)
+                .map(|t| t.lines().filter(|l| l.contains("type:function")).count())
+                .unwrap_or(0);
+            if n > 0 {
+                ctx.log(format!("Also recompiling {n} functions the decompile found ({})", extra.display()));
+                list = format!("{list};{}", extra.display());
+            }
+        }
+        cmd.env("GCRECOMP_SYMBOLS", list);
     }
     if let Some(sw) = &o.switches {
         cmd.env("GCRECOMP_SWITCH_FILE", sw)
