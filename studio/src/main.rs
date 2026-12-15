@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod debug;
+mod commands;
 mod debug_ui;
 mod dolphinsym;
 mod dbgtools_ui;
@@ -45,6 +46,7 @@ enum Page {
     Recompile,
     Functions,
     Debug,
+    Commands,
     Dependencies,
 }
 
@@ -139,6 +141,10 @@ struct App {
     last_output: Option<PathBuf>,
     dbg: DebugState,
     fx: functions_ui::FunctionsState,
+    /// The Commands page.
+    cmds: commands::CommandsState,
+    /// Game <ID> stands for on the Commands page ("" = automatic).
+    cmds_game: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -226,6 +232,8 @@ impl App {
                 ..Default::default()
             },
             fx: functions_ui::FunctionsState::default(),
+            cmds: commands::CommandsState::default(),
+            cmds_game: String::new(),
             root,
         };
         app.refresh_deps();
@@ -242,6 +250,7 @@ impl App {
                 Some("recompile") => Page::Recompile,
                 Some("debug") => Page::Debug,
                 Some("functions") => Page::Functions,
+                Some("commands") => Page::Commands,
                 Some("dependencies") => Page::Dependencies,
                 _ => Page::Library,
             };
@@ -1232,6 +1241,7 @@ impl eframe::App for App {
                     (Page::Recompile, "Recompile", "DOL -> Rust -> .exe"),
                     (Page::Functions, "Functions", "Found / unfound / unmatched, search, test"),
                     (Page::Debug, "Debug", "Functions, issues, test runs"),
+                    (Page::Commands, "Commands", "Every command, and a prompt to run them"),
                     (Page::Dependencies, "Dependencies", "Tools and downloads"),
                 ] {
                     let sel = self.page == p;
@@ -1267,6 +1277,7 @@ impl eframe::App for App {
                         Page::Recompile => self.page_recompile(ui),
                         Page::Functions => self.page_functions(ui),
                         Page::Debug => self.page_debug(ui),
+                        Page::Commands => self.page_commands(ui),
                         Page::Dependencies => self.page_deps(ui),
                     }
                 });
@@ -1300,6 +1311,10 @@ fn cli(args: &[String]) -> i32 {
             None => Err(format!("{s}: not a library game or a file")),
         }
     };
+    if args.first().map(String::as_str) == Some("help") {
+        print!("{}", if flag("md") { commands::markdown() } else { commands::help_text() });
+        return 0;
+    }
     let r = match arg(0).as_str() {
         // --cli disc extract <image> <folder> | disc toiso <image> <out.iso>:
         // any disc format, built in (no Dolphin / decomp-toolkit).
@@ -1403,7 +1418,7 @@ fn cli(args: &[String]) -> i32 {
             }
             Ok(String::new())
         }
-        _ => Err("usage: --cli port|import|decompile|recompile|symbols|index|get|deps ...".into()),
+        _ => Err("unknown command; --cli help lists them all".into()),
     };
     match r {
         Ok(m) => {
