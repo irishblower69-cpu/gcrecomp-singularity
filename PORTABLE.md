@@ -43,6 +43,11 @@ every exe in `dist\` from source:
 powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Build
 ```
 
+Every built game goes in `game-builds\<Title> (<ID>)\` beside the studio: one folder per
+game with everything it needs to run (`game.exe`, `Launcher.exe`, `game.ini`, `input.ini`,
+DLLs, the disc image, `saves\`, `textures\`). Copy that folder anywhere to play. The
+generated Rust and debug logs stay in `projects\<ID>-recompiled\`.
+
 ## Layout
 
 | Path | What |

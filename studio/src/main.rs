@@ -171,7 +171,7 @@ fn open_path(p: &Path) {
     let _ = Command::new("explorer").arg(p).spawn();
 }
 
-fn studio_root() -> PathBuf {
+pub(crate) fn studio_root() -> PathBuf {
     if let Ok(h) = std::env::var("GCSTUDIO_HOME") {
         return PathBuf::from(h);
     }
@@ -351,7 +351,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui
                 .button(RichText::new("Port a disc or DOL to PC...").strong().color(ACCENT))
-                .on_hover_text("Add the game and build it in one go: pc\\ folder with game.exe, Launcher.exe, settings and the disc")
+                .on_hover_text("Add the game and build it in one go: game-builds\\<game> folder with game.exe, Launcher.exe, settings and the disc")
                 .clicked()
             {
                 let mut exts: Vec<&str> = disc::DISC_EXTS.to_vec();
@@ -508,7 +508,7 @@ exts.extend(disc::ARCHIVE_EXTS);
                     ui.horizontal(|ui| {
                         if ui
                             .button(RichText::new("Port to PC").strong().color(ACCENT))
-                            .on_hover_text("One step: symbols -> recompile -> build -> pc\\ folder with game.exe, Launcher.exe, settings and the disc")
+                            .on_hover_text("One step: symbols -> recompile -> build -> game-builds\\<game> folder with game.exe, Launcher.exe, settings and the disc")
                             .clicked()
                         {
                             action = Some((g.id.clone(), "port"));
@@ -956,6 +956,15 @@ exts.extend(disc::ARCHIVE_EXTS);
             }
         }
         self.output_link(ui, "-recompiled");
+        let builds = self.root.join("game-builds");
+        if builds.is_dir() {
+            ui.horizontal(|ui| {
+                ui.label("Playable games (one folder each):");
+                if ui.link(builds.display().to_string()).clicked() {
+                    open_path(&builds);
+                }
+            });
+        }
     }
 
     // -------------------------------------------------------- Dependencies --
@@ -1344,7 +1353,7 @@ fn cli(args: &[String]) -> i32 {
             Some(d) => tools::install(&job, &root, d),
             None => Err(format!("unknown tool {}", arg(1))),
         },
-        // --cli port <disc|dol|ID> [out]: everything, ending in <out>\<ID>-recompiled\pc.
+        // --cli port <disc|dol|ID> [out]: everything, ending in <studio>\game-builds\<Title> (<ID>).
         "port" => {
             let out = args
                 .get(2)

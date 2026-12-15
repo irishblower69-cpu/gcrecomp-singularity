@@ -789,7 +789,7 @@ pub fn recompile(
 /// The whole flow in one job: disc image / archive / .dol (or a library game
 /// ID) -> library (sys + files, symbols from gcdata, Dolphin patches) ->
 /// symbols generated with decomp-toolkit if no decomp project has them ->
-/// recompile -> native build -> <out>\<ID>-recompiled\pc with game.exe,
+/// recompile -> native build -> <studio>\game-builds\<Title> (<ID>) with game.exe,
 /// Launcher.exe, game.ini, input.ini, banner, saves/texture folders and the disc.
 pub fn port(
     ctx: &Ctx,
@@ -870,7 +870,7 @@ pub fn port(
         package_disc: game.disc.clone(),
     };
     let r = recompile(ctx, root, &input, out, &o)?;
-    let pc = out.join(format!("{}-recompiled", game.id)).join("pc");
+    let pc = game_build_dir(root, &out.join(format!("{}-recompiled", game.id)), &game.id, &game.title);
     ctx.log(format!("[4/4] Ready: {}", pc.display()));
     Ok(format!("{r}\nStart {}", pc.join("Launcher.exe").display()))
 }
@@ -991,7 +991,33 @@ fn rust_readme(id: &str) -> String {
     )
 }
 
-/// Build game.exe from the recompiled code and package it in <dir>/pc.
+/// Where a game's playable build goes: `<studio>\game-builds\<Title> (<ID>)`,
+/// one folder per game with everything it needs to run (game.exe, Launcher,
+/// game.ini, input.ini, DLLs, the disc, saves, textures). The generated code
+/// and debug logs stay in `<out>\<ID>-recompiled`. A build from before this
+/// layout (`<ID>-recompiled\pc`) is moved here the first time.
+pub fn game_build_dir(root: &Path, rec_dir: &Path, id: &str, title: &str) -> PathBuf {
+    let clean: String = title
+        .chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { ' ' } else { c })
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean.trim_end_matches('.').trim();
+    let name = if clean.is_empty() { id.to_string() } else { format!("{clean} ({id})") };
+    let dir = root.join("game-builds").join(name);
+    let old = rec_dir.join("pc");
+    if !dir.exists() && old.join("game.exe").is_file() {
+        let _ = fs::create_dir_all(root.join("game-builds"));
+        match fs::rename(&old, &dir) {
+            Ok(()) => log::info!("Moved the game build {} -> {}", old.display(), dir.display()),
+            // In use (the game is running) or another drive: keep using it there.
+            Err(_) => return old,
+        }
+    }
+    dir
+}
+
+/// Build game.exe from the recompiled code and package it in game-builds.
 fn build(
     ctx: &Ctx,
     root: &Path,
@@ -1061,7 +1087,7 @@ fn build(
         .current_dir(&src);
     ctx.run(&mut cargo)?;
 
-    let pc = dir.join("pc");
+    let pc = game_build_dir(root, dir, &input.id, &input.title);
     mkdir(&pc)?;
     copy(&src.join("target/game").join(built_exe), &pc.join("game.exe"))?;
     if package == "gcrecomp-play" {
