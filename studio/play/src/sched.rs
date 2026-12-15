@@ -306,7 +306,10 @@ fn spawn(addr: u32, entry: u32, param: u32, stack: u32, parent: &CpuContext) {
                 Ok(Ok(Some(v))) => v,
                 Ok(_) => ctx.gpr[3],
                 Err(_) => {
-                    log::error!("[sched] thread {addr:#010x} panicked");
+                    log::error!(
+                        "[sched] thread {addr:#010x} panicked in function 0x{:08X}",
+                        gcrecomp_core::runtime::last_call()
+                    );
                     0
                 }
             };

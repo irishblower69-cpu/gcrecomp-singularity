@@ -144,6 +144,31 @@ pub fn spin(_addr: u32, ctx: &mut context::CpuContext, mem: &mut memory::MemoryM
     out_of_budget()
 }
 
+/// The generated dispatcher calls this for an address with no recompiled
+/// function (an indirect call through a pointer we never saw, a null function
+/// pointer, code loaded at run time...). Logged once per address with the
+/// function that made the call, as `missing function 0x... called from 0x...`;
+/// GCRecomp Studio's Debug page and `--cli debug` read these lines.
+#[cold]
+pub fn missing_call(addr: u32) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    // A bctr loop can hit the same address millions of times: skip the lock
+    // when it is the one we just reported.
+    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+    if LAST.swap(addr, Ordering::Relaxed) == addr {
+        return;
+    }
+    static SEEN: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if g.get_or_insert_with(HashSet::new).insert(addr) {
+        log::warn!(
+            "missing function 0x{addr:08X} called from 0x{:08X} (not recompiled)",
+            last_call()
+        );
+    }
+}
+
 /// Generated code calls this for a word that doesn't decode as a Gekko
 /// instruction (usually data embedded in .text). Logged once per address.
 pub fn illegal(addr: u32, raw: u32) {

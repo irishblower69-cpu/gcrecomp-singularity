@@ -191,7 +191,10 @@ fn spawn_game(tx: std::sync::mpsc::SyncSender<Frame>) {
             }));
             match r {
                 Ok(v) => info!("Recompiled entry returned {v:?}"),
-                Err(_) => log::error!("Recompiled game panicked"),
+                Err(_) => log::error!(
+                    "Recompiled game panicked in function 0x{:08X}",
+                    gcrecomp_core::runtime::last_call()
+                ),
             }
             let frames = hle::GX.lock().unwrap().as_ref().map_or(0, |g| g.frames());
             info!("Game thread ended after {frames} frames; lr=0x{:08X}", ctx.lr);
@@ -395,6 +398,16 @@ impl ApplicationHandler for App {
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Every panic names the recompiled function it happened in, so the studio's
+    // Debug page (and `--cli debug`) can point at the code.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!(
+            "PANIC in function 0x{:08X}: {info}",
+            gcrecomp_core::runtime::last_call()
+        );
+        default_hook(info);
+    }));
     settings::get();
     let (tx, rx) = sync_channel::<Frame>(2);
     spawn_game(tx);

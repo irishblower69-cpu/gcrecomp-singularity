@@ -17,6 +17,12 @@ launcher) in one folder. Nothing in it depends on where it sits or on whose PC i
    needs admin rights, so the Dependencies page downloads and opens Microsoft's
    installer. Click Yes in that installer, then press Re-check.
 5. Import your own GameCube disc image (ISO/GCM/RVZ/...) in **Library**.
+6. **Debug** shows every function's status (recompiled / runtime-replaced / stub /
+   missing), its Rust, assembly, Ghidra C and machine code, callers and callees,
+   and the problems found in the generated code. **Run & log** starts game.exe with
+   debug switches and sorts its log into issues that point at functions. AI agents
+   get the same data as JSON: see [AI-DEBUGGING.md](AI-DEBUGGING.md); a ready-made
+   Claude Code agent is in `.claude/agents/gc-debugger.md`.
 
 The studio keeps everything beside its exe: `library\`, `projects\`, `tools\`,
 `studio.ini`. To keep the data somewhere else, set `GCSTUDIO_HOME` to that folder.

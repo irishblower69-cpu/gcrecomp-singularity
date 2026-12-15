@@ -21,6 +21,8 @@ struct Inner {
     finished: AtomicBool,
     /// Also print log lines to stdout (--cli mode).
     echo: AtomicBool,
+    /// Also print log lines to stderr (--cli debug, whose stdout is JSON).
+    echo_err: AtomicBool,
 }
 
 /// Handle shared by the UI and the worker thread.
@@ -32,6 +34,9 @@ impl Ctx {
         let line = strip_ansi(&line.into());
         if self.0.echo.load(Ordering::Relaxed) {
             println!("{line}");
+        }
+        if self.0.echo_err.load(Ordering::Relaxed) {
+            eprintln!("{line}");
         }
         let mut log = self.0.log.lock().unwrap();
         log.push(line);
@@ -50,6 +55,10 @@ impl Ctx {
 
     pub fn echo(&self) {
         self.0.echo.store(true, Ordering::Relaxed);
+    }
+
+    pub fn echo_stderr(&self) {
+        self.0.echo_err.store(true, Ordering::Relaxed);
     }
 
     pub fn cancelled(&self) -> bool {

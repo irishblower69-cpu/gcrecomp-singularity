@@ -3,10 +3,14 @@
 //!   Library       import discs; gathers each game's assets in one place
 //!   Decompile     DOL -> assembly + symbols (decomp-toolkit), C code (Ghidra)
 //!   Recompile     DOL -> Rust (GCRecomp) -> native game.exe
+//!   Debug         every function's status, code and issues; runs the game with
+//!                 debug switches and sorts its log (also `--cli debug`, JSON)
 //!   Dependencies  checks / downloads the external tools; DEPENDENCIES.txt
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod debug;
+mod debug_ui;
 mod disc;
 mod gcdata;
 mod jobs;
@@ -33,6 +37,7 @@ enum Page {
     Library,
     Decompile,
     Recompile,
+    Debug,
     Dependencies,
 }
 
@@ -125,6 +130,33 @@ struct App {
     player: ops::PlayerConfig,
     deps: Vec<Option<PathBuf>>,
     last_output: Option<PathBuf>,
+    dbg: DebugState,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum DebugView {
+    #[default]
+    Issues,
+    Functions,
+    Run,
+}
+
+/// The Debug page's state.
+#[derive(Default)]
+struct DebugState {
+    game: String,
+    analysis: Option<debug::Analysis>,
+    view: DebugView,
+    selected: Option<u32>,
+    history: Vec<u32>,
+    filter: String,
+    status: Option<debug::Status>,
+    severity: Option<debug::Severity>,
+    run: debug::RunOptions,
+    switches: Vec<bool>,
+    /// Code of the selected function: (addr, rust, asm, c, machine code).
+    code: Option<(u32, String, Option<String>, Option<String>, Option<String>)>,
+    reload_after_job: bool,
 }
 
 fn open_path(p: &Path) {
@@ -175,6 +207,14 @@ impl App {
             rec_disc: true,
             player: ops::PlayerConfig::default(),
             last_output: None,
+            dbg: DebugState {
+                run: debug::RunOptions {
+                    seconds: 60,
+                    ..Default::default()
+                },
+                switches: vec![false; debug::SWITCHES.len()],
+                ..Default::default()
+            },
             root,
         };
         app.refresh_deps();
@@ -189,6 +229,7 @@ impl App {
             app.page = match args.get(i + 1).map(String::as_str) {
                 Some("decompile") => Page::Decompile,
                 Some("recompile") => Page::Recompile,
+                Some("debug") => Page::Debug,
                 Some("dependencies") => Page::Dependencies,
                 _ => Page::Library,
             };
@@ -1118,6 +1159,13 @@ impl eframe::App for App {
             if !id.is_empty() {
                 self.select_rec_game(&id);
             }
+            if self.dbg.reload_after_job {
+                self.dbg.reload_after_job = false;
+                if let Some(a) = self.dbg.analysis.as_mut() {
+                    a.reload_run();
+                }
+                self.dbg.view = DebugView::Issues;
+            }
             if self.dec.game.is_empty() && self.dec.file.is_empty() {
                 if let Some(g) = self.games.first() {
                     self.dec.game = g.id.clone();
@@ -1135,6 +1183,7 @@ impl eframe::App for App {
                     (Page::Library, "Library", "Your games and their assets"),
                     (Page::Decompile, "Decompile", "DOL -> assembly / C"),
                     (Page::Recompile, "Recompile", "DOL -> Rust -> .exe"),
+                    (Page::Debug, "Debug", "Functions, issues, test runs"),
                     (Page::Dependencies, "Dependencies", "Tools and downloads"),
                 ] {
                     let sel = self.page == p;
@@ -1168,6 +1217,7 @@ impl eframe::App for App {
                         Page::Library => self.page_library(ui),
                         Page::Decompile => self.page_decompile(ui),
                         Page::Recompile => self.page_recompile(ui),
+                        Page::Debug => self.page_debug(ui),
                         Page::Dependencies => self.page_deps(ui),
                     }
                 });
@@ -1181,6 +1231,15 @@ impl eframe::App for App {
 fn cli(args: &[String]) -> i32 {
     let root = studio_root();
     let settings = Settings::load(&root);
+    // --cli debug ...: JSON for scripts and AI agents (see AI-DEBUGGING.md).
+    if args.first().map(String::as_str) == Some("debug") {
+        return debug::cli(
+            &root,
+            Path::new(settings.rec_out.trim()),
+            Path::new(settings.dec_out.trim()),
+            &args[1..],
+        );
+    }
     let job = Ctx::default();
     job.echo();
     let arg = |i: usize| args.get(i).cloned().unwrap_or_default();

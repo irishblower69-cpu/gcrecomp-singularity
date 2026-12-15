@@ -342,9 +342,11 @@ impl RecompilationPipeline {
         }
 
         // Unknown address (e.g. an indirect branch to an address we didn't
-        // recompile): return silently. Logging here floods at runtime because a
-        // bctr-to-CTR loop can hit it millions of times.
-        rust_code.push_str("        _ => Ok(None),\n");
+        // recompile): report it once per address (missing_call dedupes, so a
+        // bctr-to-CTR loop can't flood the log) and return.
+        rust_code.push_str(
+            "        _ => {\n            gcrecomp_core::runtime::missing_call(address);\n            Ok(None)\n        }\n",
+        );
         rust_code.push_str("    }\n");
         rust_code.push_str("}\n\n");
 
@@ -614,7 +616,9 @@ impl RecompilationPipeline {
                 func.address, func_name
             ));
         }
-        rust_code.push_str("        _ => Ok(None),\n    }\n}\n");
+        rust_code.push_str(
+            "        _ => {\n            gcrecomp_core::runtime::missing_call(address);\n            Ok(None)\n        }\n    }\n}\n",
+        );
 
         ctx.stats.total_functions = total_functions;
         ctx.stats.successful_functions = successful;

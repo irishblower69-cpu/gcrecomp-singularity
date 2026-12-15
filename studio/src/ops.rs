@@ -877,7 +877,7 @@ pub fn port(
 
 /// Names of the SDK functions the generic runtime replaces, read from its
 /// embedded source (`h.insert("NAME", ...)` and `for name in [...]` lists).
-fn runtime_hooks() -> std::collections::BTreeSet<String> {
+pub(crate) fn runtime_hooks() -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     for (_, data) in source::files_matching("play/src/") {
         let text = String::from_utf8_lossy(&data);
