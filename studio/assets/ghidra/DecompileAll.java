@@ -3,6 +3,7 @@
 // @category GCRecomp
 
 import ghidra.app.decompiler.DecompInterface;
+import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.listing.Function;
@@ -19,7 +20,18 @@ public class DecompileAll extends GhidraScript {
         File dir = new File(out, "functions");
         dir.mkdirs();
         DecompInterface d = new DecompInterface();
+        DecompileOptions opts = new DecompileOptions();
+        opts.grabFromProgram(currentProgram);
+        d.setOptions(opts);
+        d.toggleCCode(true);
+        d.toggleSyntaxTree(true);
+        d.setSimplificationStyle("decompile");
         d.openProgram(currentProgram);
+        // Quality counts (quality.txt): what makes decompiled code wrong or hard to read.
+        String[] marks = {"halt_baddata", "Bad instruction", "unaff_", "in_r", "extraout_",
+            "UNRECOVERED_JUMPTABLE", "Removing unreachable block", "DAT_", "FUN_", "LAB_"};
+        long[] hits = new long[marks.length];
+        long[] funcsWith = new long[marks.length];
         int total = currentProgram.getFunctionManager().getFunctionCount();
         int n = 0, ok = 0;
         try (PrintWriter all = new PrintWriter(new FileWriter(new File(out, "all_functions.c")));
@@ -36,6 +48,15 @@ public class DecompileAll extends GhidraScript {
                 if (r != null && r.decompileCompleted() && r.getDecompiledFunction() != null) {
                     c = r.getDecompiledFunction().getC();
                     ok++;
+                    for (int k = 0; k < marks.length; k++) {
+                        int cnt = 0, at = 0;
+                        while ((at = c.indexOf(marks[k], at)) >= 0) {
+                            cnt++;
+                            at += marks[k].length();
+                        }
+                        hits[k] += cnt;
+                        if (cnt > 0) funcsWith[k]++;
+                    }
                 } else {
                     c = "// " + f.getName() + ": decompile failed: "
                         + (r == null ? "" : r.getErrorMessage()) + "\n";
@@ -58,6 +79,14 @@ public class DecompileAll extends GhidraScript {
             }
         }
         d.dispose();
+        try (PrintWriter q = new PrintWriter(new FileWriter(new File(out, "quality.txt")))) {
+            q.println("functions " + n);
+            q.println("decompiled " + ok);
+            q.println("failed " + (n - ok));
+            for (int k = 0; k < marks.length; k++) {
+                q.println(marks[k] + " " + hits[k] + " in " + funcsWith[k] + " functions");
+            }
+        }
         println("Decompiled " + ok + " of " + n + " functions to " + out);
     }
 }

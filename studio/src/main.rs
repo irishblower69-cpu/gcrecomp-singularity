@@ -371,7 +371,7 @@ impl App {
                 if let Some(p) = rfd::FileDialog::new()
                     .set_title("Choose a GameCube disc image or main.dol to port")
                     .add_filter("GameCube disc / archive / DOL", &exts)
-                    .pick_file()
+                    .pick_file_safe()
                 {
                     self.port(&ctx, p.display().to_string());
                 }
@@ -383,7 +383,7 @@ exts.extend(disc::ARCHIVE_EXTS);
                 if let Some(p) = rfd::FileDialog::new()
                     .set_title("Choose a GameCube disc image or main.dol")
                     .add_filter("GameCube disc / archive / DOL", &exts)
-                    .pick_file()
+                    .pick_file_safe()
                 {
                     self.import(&ctx, p);
                 }
@@ -621,7 +621,7 @@ exts.extend(disc::ARCHIVE_EXTS);
             }
             ui.horizontal(|ui| {
                 if ui.button("Add folder...").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder_safe() {
                         self.settings.search_dirs.push(p.display().to_string());
                         self.settings.save(&self.root);
                     }
@@ -665,7 +665,7 @@ exts.extend(disc::ARCHIVE_EXTS);
                 if ui.button("Browse...").clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("GameCube executable", &["dol"])
-                        .pick_file()
+                        .pick_file_safe()
                     {
                         pick.file = p.display().to_string();
                         changed = true;
@@ -696,7 +696,7 @@ exts.extend(disc::ARCHIVE_EXTS);
                 .add(egui::TextEdit::singleline(value).desired_width(330.0))
                 .changed();
             if ui.button("Browse...").clicked() {
-                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder_safe() {
                     *value = p.display().to_string();
                     changed = true;
                 }
@@ -830,7 +830,7 @@ exts.extend(disc::ARCHIVE_EXTS);
             if ui.button("Browse...").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("symbols", &["txt"])
-                    .pick_file()
+                    .pick_file_safe()
                 {
                     self.rec_symbols = p.display().to_string();
                 }
@@ -846,7 +846,7 @@ exts.extend(disc::ARCHIVE_EXTS);
             if ui.button("Browse...").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("patch INI", &["ini"])
-                    .pick_file()
+                    .pick_file_safe()
                 {
                     self.rec_switch_names = library::switch_names(&p);
                     self.rec_switches = p.display().to_string();
@@ -1180,7 +1180,56 @@ exts.extend(disc::ARCHIVE_EXTS);
     }
 }
 
+/// File dialogs block the window while open. Double-clicking a file closes
+/// the dialog on the second press, and that click's release then lands on the
+/// studio window: egui took it for a click on whatever button was under the
+/// pointer (often the one that opened the dialog, so it opened again). After a
+/// dialog closes, releases are ignored until a press happens in the studio.
+static AFTER_DIALOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+trait PickSafe {
+    fn pick_file_safe(self) -> Option<PathBuf>;
+    fn pick_folder_safe(self) -> Option<PathBuf>;
+}
+
+impl PickSafe for rfd::FileDialog {
+    fn pick_file_safe(self) -> Option<PathBuf> {
+        let r = self.pick_file();
+        AFTER_DIALOG.store(true, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+    fn pick_folder_safe(self) -> Option<PathBuf> {
+        let r = self.pick_folder();
+        AFTER_DIALOG.store(true, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+}
+
+/// Drop pointer releases that have no press in the studio (see AFTER_DIALOG).
+fn drop_stray_releases(events: &mut Vec<egui::Event>) {
+    use std::sync::atomic::Ordering;
+    if !AFTER_DIALOG.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut waiting = true;
+    events.retain(|e| match e {
+        egui::Event::PointerButton { pressed: true, .. } => {
+            waiting = false;
+            true
+        }
+        egui::Event::PointerButton { pressed: false, .. } => !waiting,
+        _ => true,
+    });
+    if !waiting {
+        AFTER_DIALOG.store(false, Ordering::Relaxed);
+    }
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        drop_stray_releases(&mut raw_input.events);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.job.take_finished() {
             self.games = library::scan(&self.root);
@@ -1453,4 +1502,38 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn button(pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn release_after_a_dialog_is_not_a_click() {
+        // The dialog's double-click release arrives on its own: dropped.
+        AFTER_DIALOG.store(true, Ordering::Relaxed);
+        let mut ev = vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0)), button(false)];
+        drop_stray_releases(&mut ev);
+        assert_eq!(ev.len(), 1);
+        assert!(AFTER_DIALOG.load(Ordering::Relaxed), "still waiting for a real press");
+        // A real click afterwards goes through and ends the guard.
+        let mut ev = vec![button(true), button(false)];
+        drop_stray_releases(&mut ev);
+        assert_eq!(ev.len(), 2);
+        assert!(!AFTER_DIALOG.load(Ordering::Relaxed));
+        // Normal input is untouched.
+        let mut ev = vec![button(false)];
+        drop_stray_releases(&mut ev);
+        assert_eq!(ev.len(), 1);
+    }
 }

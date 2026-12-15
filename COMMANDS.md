@@ -33,7 +33,7 @@ This file is generated from `studio/src/commands.rs` (`--cli help md`).
 | Command | What it does |
 |---|---|
 | `port <disc\|dol\|ID> [out] [widescreen]` | Everything in one go: import, symbols, recompile, build -> game-builds\<Title> (<ID>). |
-| `decompile <ID\|dol> <out> [asm] [c]` | asm: decomp-toolkit assembly + symbols.txt/splits.txt; c: Ghidra C for every function. Writes <out>\<ID>-decomp. |
+| `decompile <ID\|dol> <out> [asm] [c]` | asm: decomp-toolkit assembly + symbols.txt/splits.txt; c: Ghidra C for every function (GameCube Loader, symbol maps found on disk loaded automatically, extra functions in c\new_functions.txt, quality in c\quality.txt). Writes <out>\<ID>-decomp. |
 | `recompile <ID\|dol> <out> [build] [widescreen] [disc]` | PowerPC -> Rust in <out>\<ID>-recompiled\rust; build: also compile game.exe into game-builds\<Title> (<ID>); disc: put the disc next to it. |
 | `report <ID\|dol> <out>` | SDK report of an existing recompile (which Dolphin SDK libraries the game uses and how they're handled). |
 

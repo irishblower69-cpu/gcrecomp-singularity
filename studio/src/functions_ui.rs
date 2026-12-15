@@ -2,7 +2,7 @@
 //! search, and a per-function test with its log (analysis in debug.rs).
 
 use crate::debug::{self, Category, Verdict};
-use crate::{open_path, App, Page, ACCENT, BAD, DIM, OK};
+use crate::{open_path, App, Page, PickSafe, ACCENT, BAD, DIM, OK};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 
@@ -552,7 +552,7 @@ impl App {
             let file = if what == "import" {
                 match rfd::FileDialog::new()
                     .add_filter("Symbols", &["map", "csv", "txt", "tsv"])
-                    .pick_file()
+                    .pick_file_safe()
                 {
                     Some(f) => Some(f),
                     None => return,

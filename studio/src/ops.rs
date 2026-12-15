@@ -210,6 +210,38 @@ pub fn decompile(
         }
     }
     let mut summary = Vec::new();
+    // Names are fetched automatically (maps on disk, signatures, Dolphin's
+    // database) into this project's symbols.txt, and into the library's when
+    // the studio feeds the library.
+    let disk_files = disk_symbol_files(input);
+    let fetch = |summary: &mut Vec<String>| {
+        if !symbols.is_file() {
+            return;
+        }
+        ctx.progress(0.0, "Fetching symbol names");
+        match crate::symmatch::auto_fetch(ctx, root, &input.dol, &symbols, &disk_files, true) {
+            Ok((r, msg)) => {
+                ctx.log(msg);
+                if !r.is_empty() {
+                    summary.push(format!("{} names fetched", r.len()));
+                }
+            }
+            Err(e) => ctx.log(format!("Symbol fetch skipped: {e}")),
+        }
+        if o.feed_library {
+            if let Some(lib) = input.game.as_ref().map(|g| g.dir.join("symbols.txt")).filter(|p| p.is_file()) {
+                match crate::symmatch::auto_fetch(ctx, root, &input.dol, &lib, &disk_files, true) {
+                    Ok((r, msg)) if !r.is_empty() => ctx.log(format!("Library: {msg}")),
+                    Ok(_) => {}
+                    Err(e) => ctx.log(format!("Library symbol fetch skipped: {e}")),
+                }
+            }
+        }
+    };
+    let had_symbols = symbols.is_file();
+    if had_symbols {
+        fetch(&mut summary);
+    }
 
     if o.asm {
         let dtk = tools::find(root, "dtk")
@@ -244,6 +276,9 @@ pub fn decompile(
         summary.push(format!("{n} assembly files, {funcs} functions"));
         ctx.log(format!("Assembly: {}", asm.display()));
         ctx.log(format!("Symbols:  {}", symbols.display()));
+        if !had_symbols {
+            fetch(&mut summary);
+        }
         if o.feed_library {
             if let Some(g) = input.game.as_ref().filter(|g| g.symbols.is_none()) {
                 library::set_symbols(g, &symbols, "Decompile (decomp-toolkit)")?;
@@ -272,13 +307,25 @@ pub fn decompile(
             }
             None => ctx.log(format!("Couldn't read the Java version of {}", java.display())),
         }
-        let java_home = java
-            .parent()
-            .and_then(Path::parent)
-            .ok_or("bad Java path")?;
+        let real_home = real_java_home(&java);
+        let java_home = match &real_home {
+            Some(h) => h.as_path(),
+            None => java.parent().and_then(Path::parent).ok_or("bad Java path")?,
+        };
         // Best: the Ghidra GameCube Loader extension loads main.dol itself (DOL
         // sections, OS globals + hardware registers, Gekko CPU, GameCube
         // analyzers). Without it: a flat memory image on the Gekko language.
+        // The GameCube Loader gives Ghidra the Gekko CPU (paired singles) and
+        // the DOL's real sections; without it ~1 function in 9 decompiles to
+        // "bad instruction". Fetch its source when it's missing.
+        if tools::gc_loader_src(root).is_none() {
+            if let Some(dep) = tools::DEPS.iter().find(|d| d.key == "gcloader") {
+                ctx.log("Getting the Ghidra GameCube Loader (Gekko CPU + DOL loader)");
+                if let Err(e) = tools::install(ctx, root, dep) {
+                    ctx.log(format!("Couldn't get the GameCube Loader: {e}"));
+                }
+            }
+        }
         let gc_loader = ghidra_gc_loader(ctx, root, &ghidra, java_home);
         let language = if gc_loader {
             ""
@@ -298,6 +345,8 @@ pub fn decompile(
             include_str!("../assets/ghidra/DecompileAll.java"),
         )
         .map_err(|e| e.to_string())?;
+        fs::write(scripts.join("FindMore.java"), include_str!("../assets/ghidra/FindMore.java"))
+            .map_err(|e| e.to_string())?;
         let dol = fs::read(&input.dol).map_err(|e| e.to_string())?;
         let (base, image) = flat_image(&dol).ok_or("main.dol has no sections")?;
         let (r13, r2) = sda_bases(base, &image);
@@ -310,6 +359,13 @@ pub fn decompile(
             hex(r13),
             hex(r2)
         ));
+        // Symbol files already on disk (disc linker maps, Dolphin maps, maps
+        // in the game folder) are loaded automatically.
+        let disk_syms = gdir.join("disk_symbols.txt");
+        let disk_n = write_disk_symbols(ctx, &disk_files, &disk_syms);
+        if disk_n == 0 {
+            ctx.log("No symbol maps found on disk (disc files, game folder, Dolphin Maps)");
+        }
         let img = gdir.join("memory.bin");
         fs::write(&img, &image).map_err(|e| e.to_string())?;
         let c_out = proj.join("c");
@@ -342,6 +398,10 @@ pub fn decompile(
                 .arg(&symbols)
                 .arg(hex(r13))
                 .arg(hex(r2))
+                .arg(if disk_n > 0 { disk_syms.as_os_str() } else { std::ffi::OsStr::new("-") })
+                .args(["-postScript", "FindMore.java"])
+                .arg(&c_out)
+                .arg(&symbols)
                 .args(["-postScript", "DecompileAll.java"])
                 .arg(&c_out)
                 .arg("-deleteProject")
@@ -356,6 +416,15 @@ pub fn decompile(
             return Err("Ghidra finished but wrote no C files (see the log)".into());
         }
         summary.push(format!("{n} functions in C"));
+        if let Ok(q) = fs::read_to_string(c_out.join("quality.txt")) {
+            ctx.log(format!("Decompile quality ({}):\n{q}", c_out.join("quality.txt").display()));
+        }
+        if let Ok(t) = fs::read_to_string(c_out.join("new_functions.txt")) {
+            let k = t.lines().filter(|l| l.contains("type:function")).count();
+            if k > 0 {
+                summary.push(format!("{k} functions found beyond symbols.txt (c\\new_functions.txt)"));
+            }
+        }
         ctx.log(format!("C code: {}", c_out.display()));
     }
 
@@ -369,6 +438,105 @@ pub fn decompile(
 }
 
 const GRADLE_VERSION: &str = "9.1.0";
+
+/// Symbol files for this game that are already on disk: linker maps that
+/// shipped on the disc (files\**\*.map, sys\main.map: the developers' own
+/// names and sizes), maps and CSVs dropped in the game's library folder, and
+/// Dolphin's map for the game (Dolphin Emulator\Maps\<ID>.map).
+pub fn disk_symbol_files(input: &Input) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if p.is_dir() {
+                // Studio output and backups aren't symbol sources.
+                if depth > 0 && !name.ends_with("-decomp") && !name.starts_with('.') {
+                    walk(&p, depth - 1, out);
+                }
+            } else if (name.ends_with(".map") || name.ends_with(".csv")) && !name.contains("matched") {
+                out.push(p);
+            }
+        }
+    }
+    let mut v = Vec::new();
+    let game_dir = input
+        .game
+        .as_ref()
+        .map(|g| g.dir.clone())
+        .or_else(|| input.dol.parent().and_then(Path::parent).map(Path::to_path_buf));
+    if let Some(d) = game_dir {
+        walk(&d, 6, &mut v);
+    } else if let Some(d) = input.dol.parent() {
+        walk(d, 0, &mut v);
+    }
+    let mut dolphin = Vec::new();
+    if let Ok(h) = std::env::var("USERPROFILE") {
+        dolphin.push(Path::new(&h).join("Documents/Dolphin Emulator/Maps"));
+    }
+    if let Ok(a) = std::env::var("APPDATA") {
+        dolphin.push(Path::new(&a).join("Dolphin Emulator/Maps"));
+    }
+    for d in dolphin {
+        let m = d.join(format!("{}.map", input.id));
+        if m.is_file() {
+            v.push(m);
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Read the symbol files found on disk into one symbols.txt-style list for
+/// Ghidra. Names from a CodeWarrior linker map (the developers' own) are
+/// marked `prio:1` and win over every other name; the rest only replace
+/// generated names (fn_80001234). Returns how many functions were written.
+pub fn write_disk_symbols(ctx: &Ctx, files: &[PathBuf], out: &Path) -> usize {
+    let mut text = String::from("// Symbols found on disk, for Ghidra (GCRecomp Studio).\n");
+    let mut n = 0;
+    for f in files {
+        match crate::symmatch::import_file(f) {
+            Ok((syms, kind)) => {
+                let prio = kind == "CodeWarrior map";
+                ctx.log(format!("Symbols from disk: {} ({kind}, {} functions)", f.display(), syms.len()));
+                for s in syms {
+                    let name = crate::symmatch::clean(&s.name);
+                    text.push_str(&format!(
+                        "{name} = .text:0x{:08X}; // type:function size:0x{:X}{}\n",
+                        s.addr,
+                        s.size,
+                        if prio { " prio:1" } else { "" }
+                    ));
+                    n += 1;
+                }
+            }
+            Err(e) if f.extension().is_some_and(|x| x == "map") => {
+                ctx.log(format!("Skipped {}: {e}", f.display()))
+            }
+            Err(_) => {}
+        }
+    }
+    if n > 0 {
+        let _ = fs::write(out, text);
+    } else {
+        let _ = fs::remove_file(out);
+    }
+    n
+}
+
+/// The JDK folder a java.exe belongs to, as Java itself reports it. A java.exe
+/// found on PATH is often a launcher shim (Oracle's Common Files\javapath),
+/// whose parent folder is not a JDK, and Gradle refuses a wrong JAVA_HOME.
+fn real_java_home(java: &Path) -> Option<PathBuf> {
+    let mut c = Command::new(java);
+    c.args(["-XshowSettings:properties", "-version"]);
+    crate::jobs::no_window(&mut c);
+    let out = c.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
+    let home = text.lines().find_map(|l| l.trim().strip_prefix("java.home = "))?;
+    Some(PathBuf::from(home.trim())).filter(|p| p.join("bin/java.exe").is_file())
+}
 
 /// Copy a source tree for building, leaving out build output.
 fn copy_src(from: &Path, to: &Path) -> Result<(), String> {
@@ -579,7 +747,11 @@ fn decomp_readme(id: &str) -> String {
          config/{id}/splits.txt      which addresses belong to which object file\r\n\
          build/{id}/asm/*.s          assembly for every object (decomp-toolkit)\r\n\
          c/all_functions.c          C pseudocode for every function (Ghidra)\r\n\
-         c/functions/*.c            the same, one file per function\r\n\r\n\
+         c/functions/*.c            the same, one file per function\r\n\
+         c/functions.csv            address, name and size of every function\r\n\
+         c/new_functions.txt        functions Ghidra found that symbols.txt lacks (symbols.txt format)\r\n\
+         c/quality.txt              decompile problem counts (bad instructions, unaff_, ...)\r\n\
+         ghidra/disk_symbols.txt    symbol maps found on disk (disc .map files, Dolphin Maps), applied\r\n\r\n\
          Rename functions in symbols.txt and run Decompile again to regenerate the\r\n\
          assembly with the new names; the recompiler uses symbols.txt too.\r\n\
          To turn this into a matching decomp project, start from\r\n\
@@ -1348,5 +1520,43 @@ mod tests {
         assert_eq!(base, 0x8000_3100);
         assert_eq!(img.len(), 0x30);
         assert_eq!((img[0], img[0x20]), (0xAA, 0xBB));
+    }
+
+    #[test]
+    fn finds_and_reads_symbol_maps_on_disk() {
+        let d = std::env::temp_dir().join(format!("gcr-disksyms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("sys")).unwrap();
+        fs::create_dir_all(d.join("files/debug")).unwrap();
+        fs::create_dir_all(d.join("GAME-decomp")).unwrap();
+        fs::write(d.join("sys/main.dol"), b"").unwrap();
+        fs::write(
+            d.join("files/debug/framework.MAP"),
+            "Link map of __start\n.text section layout\n  Starting        Virtual\n  address  Size   address\n  00000000 000040 80005940  4 DVDOpen \tdvd.a dvdfs.c\n  00000040 000020 80005980  4 Foo::Bar(int) \tfoo.o\n",
+        )
+        .unwrap();
+        fs::write(d.join("names.csv"), "Name,Location,Function Size\nMyFunc,80006000,32\n").unwrap();
+        fs::write(d.join("GAME-decomp/functions.csv"), "Name,Location\nX,80007000\n").unwrap();
+        let input = Input {
+            id: "GAME".into(),
+            title: String::new(),
+            dol: d.join("sys/main.dol"),
+            symbols: None,
+            game: None,
+        };
+        let found = disk_symbol_files(&input);
+        let names: Vec<String> =
+            found.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert!(names.contains(&"framework.MAP".to_string()), "{names:?}");
+        assert!(names.contains(&"names.csv".to_string()), "{names:?}");
+        assert!(!names.contains(&"functions.csv".to_string()), "decomp output must be skipped");
+        let out = d.join("disk_symbols.txt");
+        let ctx = Ctx::default();
+        assert_eq!(write_disk_symbols(&ctx, &found, &out), 3);
+        let t = fs::read_to_string(&out).unwrap();
+        assert!(t.contains("DVDOpen = .text:0x80005940; // type:function size:0x40 prio:1"), "{t}");
+        assert!(t.contains("Foo__Bar = .text:0x80005980;"), "{t}");
+        assert!(t.contains("MyFunc = .text:0x80006000; // type:function size:0x20\n"), "{t}");
+        let _ = fs::remove_dir_all(&d);
     }
 }

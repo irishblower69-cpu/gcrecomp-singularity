@@ -603,6 +603,88 @@ pub fn apply(symbols: &Path, renames: &[Rename]) -> Result<PathBuf, String> {
     Ok(bak)
 }
 
+/// Fetch names automatically for one symbols.txt, from every source the
+/// studio has, best first: symbol maps on disk for this exact DOL (disc
+/// linker maps, Dolphin maps: by address), the signature databases (built-in
+/// SDK and learnt ones), then Dolphin's signature database (downloaded once
+/// into <studio>\signatures when it's missing). Only generated names
+/// (fn_80001234) are replaced; one address is renamed once. With `apply`, the
+/// names are written (a backup first). Returns the renames and a log line.
+pub fn auto_fetch(
+    ctx: &crate::jobs::Ctx,
+    root: &Path,
+    dol_path: &Path,
+    symbols: &Path,
+    disk_files: &[PathBuf],
+    apply_now: bool,
+) -> Result<(Vec<Rename>, String), String> {
+    let text = fs::read_to_string(symbols).map_err(|e| format!("{}: {e}", symbols.display()))?;
+    let syms = parse_symbols_txt(&text);
+    if syms.is_empty() {
+        return Ok((Vec::new(), "no functions in symbols.txt yet".into()));
+    }
+    let dol = Dol::load(dol_path)?;
+    let mut all: Vec<Rename> = Vec::new();
+    let mut taken: HashSet<u32> = HashSet::new();
+    let mut parts = Vec::new();
+    let mut add = |all: &mut Vec<Rename>, taken: &mut HashSet<u32>, r: Vec<Rename>, what: String| {
+        let before = all.len();
+        for x in r {
+            if taken.insert(x.addr) {
+                all.push(x);
+            }
+        }
+        let n = all.len() - before;
+        if n > 0 {
+            parts.push(format!("{n} from {what}"));
+        }
+    };
+    // 1. Maps on disk that describe this DOL.
+    for f in disk_files {
+        let Ok((imp, kind)) = import_file(f) else { continue };
+        let in_code = imp.iter().filter(|s| dol.in_text(s.addr)).count();
+        if imp.is_empty() || in_code * 100 < imp.len() * 90 {
+            continue;
+        }
+        let imp: Vec<Sym> = imp.into_iter().map(|s| Sym { name: clean(&s.name), ..s }).collect();
+        let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
+        add(&mut all, &mut taken, match_imported(&syms, &imp), format!("{name} ({kind})"));
+    }
+    // 2. Signature databases.
+    let (sigs, from) = all_signatures(root);
+    if !sigs.is_empty() {
+        add(&mut all, &mut taken, match_signatures(&dol, &syms, &sigs), format!("signatures ({})", from.join(", ")));
+    }
+    // 3. Dolphin's signature database, fetched once.
+    if crate::dolphinsym::databases(root).is_empty() {
+        ctx.log("Getting Dolphin's signature database (totaldb.dsy, once)");
+        match crate::dolphinsym::get_totaldb(ctx, root) {
+            Ok(m) => ctx.log(m),
+            Err(e) => ctx.log(format!("Couldn't get Dolphin's signature database: {e}")),
+        }
+    }
+    let dbs = crate::dolphinsym::databases(root);
+    if !dbs.is_empty() {
+        let r = crate::dolphinsym::match_dbs(&dol, &syms, &dbs);
+        add(&mut all, &mut taken, r, "Dolphin's signature database".into());
+    }
+    // Never give two functions the same new name.
+    let mut used: HashSet<String> = syms.iter().map(|s| s.name.clone()).collect();
+    all.retain(|r| used.insert(clean(&r.new)));
+    let named = syms.iter().filter(|s| !is_generic(&s.name)).count();
+    let mut msg = format!(
+        "Symbols fetched automatically: {} functions, {named} named before, {} new names{}",
+        syms.len(),
+        all.len(),
+        if parts.is_empty() { String::new() } else { format!(" ({})", parts.join(", ")) }
+    );
+    if apply_now && !all.is_empty() {
+        let bak = apply(symbols, &all)?;
+        msg += &format!("; written to {} (backup {})", symbols.display(), bak.display());
+    }
+    Ok((all, msg))
+}
+
 /// Put the newest backup back.
 pub fn undo(symbols: &Path) -> Result<PathBuf, String> {
     let dir = symbols.parent().ok_or("no folder")?;
@@ -692,6 +774,19 @@ pub fn run_import(g: &Game, file: &Path, dry: bool) -> Result<(Vec<Rename>, Stri
     let imp: Vec<Sym> = imp.into_iter().map(|s| Sym { name: clean(&s.name), ..s }).collect();
     let r = match_imported(&syms, &imp);
     let mut msg = format!("{} from {} ({kind}, {} functions): {} names.", g.id, file.display(), imp.len(), r.len());
+    if r.is_empty() {
+        // Say why nothing changed, so it doesn't look like the import did nothing.
+        let at: HashSet<u32> = imp.iter().map(|s| s.addr).collect();
+        let hit: Vec<&Sym> = syms.iter().filter(|t| at.contains(&t.addr)).collect();
+        let open = hit.iter().filter(|t| is_generic(&t.name)).count();
+        msg += &if hit.is_empty() {
+            " None of its addresses is a function start in this game's symbols.txt.".to_string()
+        } else if open == 0 {
+            format!(" All {} functions it names already have names here.", hit.len())
+        } else {
+            format!(" {open} unnamed functions are at its addresses, but it has no real names for them.")
+        };
+    }
     if !dry && !r.is_empty() {
         let bak = apply(&path, &r)?;
         msg += &format!(" Written to symbols.txt (backup {}). Recompile to use the names.", bak.display());
