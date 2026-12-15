@@ -366,6 +366,19 @@ pub fn decompile(
         if disk_n == 0 {
             ctx.log("No symbol maps found on disk (disc files, game folder, Dolphin Maps)");
         }
+        let loader_maps: Vec<String> = crate::symmatch::Dol::load(&input.dol)
+            .map(|d| {
+                disk_files
+                    .iter()
+                    .filter(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("map")))
+                    .filter(|f| crate::symmatch::fits_dol(&d, f))
+                    .map(|f| f.display().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for m in &loader_maps {
+            ctx.log(format!("GameCube Loader: symbol map {m}"));
+        }
         let img = gdir.join("memory.bin");
         fs::write(&img, &image).map_err(|e| e.to_string())?;
         let c_out = proj.join("c");
@@ -405,6 +418,9 @@ pub fn decompile(
                 .args(["-postScript", "DecompileAll.java"])
                 .arg(&c_out)
                 .arg("-deleteProject")
+                // The symbol maps the GameCube Loader loads itself: only those
+                // that fit this DOL (never ask, never guess).
+                .env("GCRECOMP_SYMBOL_MAPS", loader_maps.join(";"))
                 .env("JAVA_HOME", java_home)
                 // Ghidra's own settings/cache folder inside the studio: keeps it
                 // portable and away from caches left by other Java versions
@@ -555,6 +571,52 @@ fn copy_src(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Which GCRecomp changes the installed GameCube Loader has (a file next to
+/// its jar). An older or unpatched install is rebuilt once.
+const GC_LOADER_PATCH_FILE: &str = "gcrecomp-patch.txt";
+const GC_LOADER_PATCH: &str = "1 automatic symbol maps";
+
+/// Make the GameCube Loader find a game's symbol map by itself instead of
+/// asking "Load Symbols?" (a dialog that stops Ghidra until someone answers).
+/// It takes the maps GCRecomp Studio checked (GCRECOMP_SYMBOL_MAPS), or looks
+/// next to the DOL, in the game folder and in Dolphin's Maps folder; the
+/// question is only asked in Ghidra's own window, when nothing was found.
+fn patch_gc_loader(ctx: &Ctx, work: &Path) -> Result<(), String> {
+    let java = work.join("src/main/java/gamecubeloader");
+    fs::write(
+        java.join("common/GCRecompMaps.java"),
+        include_str!("../assets/ghidra/gcloader/GCRecompMaps.java"),
+    )
+    .map_err(|e| e.to_string())?;
+    let edit = |file: &str, from: &str, to: &str| -> Result<(), String> {
+        let p = java.join(file);
+        let text = fs::read_to_string(&p).map_err(|e| format!("{file}: {e}"))?;
+        if text.contains(from) {
+            fs::write(&p, text.replacen(from, to, 1)).map_err(|e| format!("{file}: {e}"))
+        } else {
+            ctx.log(format!("GameCube Loader: {file} has changed; its symbol map question is left as it is"));
+            Ok(())
+        }
+    };
+    edit(
+        "dol/DOLProgramBuilder.java",
+        "if (mapLoadedResult != null && !mapLoadedResult.loaded) {",
+        "if (mapLoadedResult != null && !mapLoadedResult.loaded) {\n\
+         \t\t\tmapLoadedResult = gamecubeloader.common.GCRecompMaps.find(provider.getFile(), program, settings.monitor(),\n\
+         \t\t\t\tdol.textSectionMemoryAddresses[0], 32, dol.bssMemoryAddress, provider.getName());\n\
+         \t\t}\n\
+         \t\tif (mapLoadedResult != null && !mapLoadedResult.loaded && gamecubeloader.common.GCRecompMaps.mayAsk()) {",
+    )?;
+    for file in ["rel/RELProgramBuilder.java", "ramdump/RAMDumpProgramBuilder.java"] {
+        edit(
+            file,
+            "OptionDialog.showOptionNoCancelDialog(null, \"Load Symbols?\"",
+            "gamecubeloader.common.GCRecompMaps.mayAsk() && OptionDialog.showOptionNoCancelDialog(null, \"Load Symbols?\"",
+        )?;
+    }
+    Ok(())
+}
+
 /// The Ghidra GameCube Loader extension (Cuyler36/Ghidra-GameCube-Loader),
 /// installed in this Ghidra. If it isn't, build it from its source folder
 /// (tools\gcloader from the Dependencies page, GCRecomp Studio\Ghidra-GameCube-Loader-master,
@@ -572,7 +634,8 @@ fn ghidra_gc_loader(ctx: &Ctx, root: &Path, analyze_headless: &Path, java_home: 
         ctx.log("Ghidra: GameCube Loader extension (DOL sections, OS globals, hardware registers, Gekko CPU, GameCube analyzers)");
         true
     };
-    if ext.join("lib/GameCubeLoader.jar").is_file() && sla.is_file() {
+    let patched = fs::read_to_string(ext.join(GC_LOADER_PATCH_FILE)).is_ok_and(|v| v.trim() == GC_LOADER_PATCH);
+    if ext.join("lib/GameCubeLoader.jar").is_file() && sla.is_file() && patched {
         return ready(ctx);
     }
     let src = tools::gc_loader_src(root);
@@ -612,6 +675,7 @@ fn ghidra_gc_loader(ctx: &Ctx, root: &Path, analyze_headless: &Path, java_home: 
                 fs::write(&bg, text).map_err(|e| e.to_string())?;
             }
         }
+        patch_gc_loader(ctx, &work)?;
         ctx.progress(0.0, "Building the Ghidra GameCube Loader extension (once)");
         ctx.run(
             Command::new(&gradle)
@@ -636,7 +700,7 @@ fn ghidra_gc_loader(ctx: &Ctx, root: &Path, analyze_headless: &Path, java_home: 
                 .env("JAVA_HOME", java_home),
         )?;
         if ext.join("lib/GameCubeLoader.jar").is_file() && sla.is_file() {
-            Ok(())
+            fs::write(ext.join(GC_LOADER_PATCH_FILE), GC_LOADER_PATCH).map_err(|e| e.to_string())
         } else {
             Err("installed files are missing".into())
         }

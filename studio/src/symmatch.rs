@@ -610,6 +610,17 @@ pub fn apply(symbols: &Path, renames: &[Rename]) -> Result<PathBuf, String> {
 /// into <studio>\signatures when it's missing). Only generated names
 /// (fn_80001234) are replaced; one address is renamed once. With `apply`, the
 /// names are written (a backup first). Returns the renames and a log line.
+/// Whether a symbol file describes this DOL: 90% of its functions are in the
+/// DOL's code (a map of another version or region points elsewhere).
+pub fn fits_dol(dol: &Dol, file: &Path) -> bool {
+    import_file(file).is_ok_and(|(imp, _)| syms_fit_dol(dol, &imp))
+}
+
+fn syms_fit_dol(dol: &Dol, imp: &[Sym]) -> bool {
+    let in_code = imp.iter().filter(|s| dol.in_text(s.addr)).count();
+    !imp.is_empty() && in_code * 100 >= imp.len() * 90
+}
+
 pub fn auto_fetch(
     ctx: &crate::jobs::Ctx,
     root: &Path,
@@ -642,8 +653,7 @@ pub fn auto_fetch(
     // 1. Maps on disk that describe this DOL.
     for f in disk_files {
         let Ok((imp, kind)) = import_file(f) else { continue };
-        let in_code = imp.iter().filter(|s| dol.in_text(s.addr)).count();
-        if imp.is_empty() || in_code * 100 < imp.len() * 90 {
+        if !syms_fit_dol(&dol, &imp) {
             continue;
         }
         let imp: Vec<Sym> = imp.into_iter().map(|s| Sym { name: clean(&s.name), ..s }).collect();
