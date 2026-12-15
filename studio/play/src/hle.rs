@@ -250,6 +250,8 @@ pub fn handlers() -> HashMap<&'static str, HookFn> {
     crate::input::install(&mut h);
     // DVD
     crate::disc::install(&mut h);
+    // Intro movies (skip_intro)
+    crate::intro::install(&mut h);
     crate::boot::install(&mut h);
     // CARD
     crate::card::install(&mut h);

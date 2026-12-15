@@ -28,6 +28,7 @@ mod hle;
 mod hle_math;
 mod image;
 mod input;
+mod intro;
 mod irq;
 mod mmio;
 mod sched;

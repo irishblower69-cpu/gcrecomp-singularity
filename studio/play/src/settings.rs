@@ -29,6 +29,8 @@ pub struct Settings {
     pub patches: Vec<String>,
     /// Save every texture under its Dolphin texture-pack name.
     pub dump_textures: bool,
+    /// Skip boot logo / intro movies (see intro.rs).
+    pub skip_intro: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             iso: None,
             patches: Vec::new(),
             dump_textures: false,
+            skip_intro: true,
         }
     }
 }
@@ -102,6 +105,7 @@ fn apply_ini(s: &mut Settings, text: &str) {
             "widescreen" => s.widescreen = flag(v),
             "fps60" => s.fps60 = flag(v),
             "dump_textures" => s.dump_textures = flag(v),
+            "skip_intro" => s.skip_intro = flag(v),
             "msaa" => s.msaa = v.parse::<u32>().unwrap_or(1).clamp(1, 8).next_power_of_two(),
             "backend" => s.backend = v.to_ascii_lowercase(),
             "iso" | "disc" if !v.is_empty() => s.iso = Some(v.to_string()),
@@ -122,6 +126,7 @@ fn apply_args(s: &mut Settings, args: impl Iterator<Item = String>) {
             "--widescreen" => s.widescreen = true,
             "--fps60" => s.fps60 = true,
             "--dump-textures" => s.dump_textures = true,
+            "--play-intro" => s.skip_intro = false,
             "--msaa" => {
                 if let Some(n) = args.next().and_then(|v| v.parse::<u32>().ok()) {
                     s.msaa = n.clamp(1, 8).next_power_of_two();

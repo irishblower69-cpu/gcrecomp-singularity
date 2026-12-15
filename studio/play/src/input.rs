@@ -25,7 +25,7 @@ const UP: u16 = 0x0008;
 const Z: u16 = 0x0010;
 const R: u16 = 0x0020;
 const L: u16 = 0x0040;
-const A: u16 = 0x0100;
+pub const A: u16 = 0x0100;
 const B: u16 = 0x0200;
 const X: u16 = 0x0400;
 const Y: u16 = 0x0800;
@@ -548,6 +548,7 @@ fn poll_ports() -> [Pad; 4] {
 pub fn pad_read(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
     let base = ctx.gpr[3];
     let mut pads = poll_ports();
+    crate::intro::pad(&mut pads);
     crate::dbgtools::input(&mut pads);
     for (i, p) in pads.iter().enumerate() {
         CONNECTED[i].store(p.connected, Ordering::Relaxed);
