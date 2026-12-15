@@ -9,7 +9,6 @@
 use super::context::CpuContext;
 use super::memory::MemoryManager;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 pub type HookFn = fn(&mut CpuContext, &mut MemoryManager) -> bool;
@@ -39,67 +38,20 @@ pub fn install(symbols: &[(u32, &str)], handlers: &HashMap<&str, HookFn>) {
         }
     }
     log::info!("HLE: installed {n} hooks");
+    super::tools::set_symbols(symbols);
     let _ = TABLE.set(table);
 }
 
-/// `GCRECOMP_WATCH=<hex address>`: log every entry into that one function
-/// (arguments and caller) so a single function can be tested in the running
-/// game. 1 = not read yet, 0 = off.
-static WATCH: AtomicU32 = AtomicU32::new(1);
-static WATCH_HITS: AtomicU32 = AtomicU32::new(0);
-
-#[cold]
-#[inline(never)]
-fn watch(addr: u32, ctx: &CpuContext) {
-    let mut w = WATCH.load(Ordering::Relaxed);
-    if w == 1 {
-        w = std::env::var("GCRECOMP_WATCH")
-            .ok()
-            .and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-            .unwrap_or(0);
-        WATCH.store(w, Ordering::Relaxed);
-        if w != 0 {
-            log::info!("WATCH armed for 0x{w:08X}");
-        }
-    }
-    if w == 0 || w != addr {
-        return;
-    }
-    let n = WATCH_HITS.fetch_add(1, Ordering::Relaxed) + 1;
-    let limit: u32 = std::env::var("GCRECOMP_WATCH_N")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100);
-    if n <= limit || n % 10_000 == 0 {
-        log::info!(
-            "WATCH 0x{addr:08X} #{n} from 0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X} r6=0x{:08X} r7=0x{:08X} r8=0x{:08X} f1={} sp=0x{:08X}",
-            ctx.lr,
-            ctx.gpr[3],
-            ctx.gpr[4],
-            ctx.gpr[5],
-            ctx.gpr[6],
-            ctx.gpr[7],
-            ctx.gpr[8],
-            ctx.fpr[1],
-            ctx.gpr[1]
-        );
-    }
-}
-
-/// GCRECOMP_WATCH check, for every hook entry point (this one and the
-/// multi-program wrapper the studio generates).
+/// Kept for generated wrappers from before the debug tools; does nothing.
 #[inline(always)]
-pub fn watch_check(addr: u32, ctx: &CpuContext) {
-    let w = WATCH.load(Ordering::Relaxed);
-    if w == addr || w == 1 {
-        watch(addr, ctx);
-    }
-}
+pub fn watch_check(_addr: u32, _ctx: &CpuContext) {}
 
 /// Called at the top of every generated function.
 #[inline(always)]
 pub fn hook(addr: u32, ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
-    watch_check(addr, ctx);
+    if super::tools::enter(addr, ctx, mem) {
+        return true;
+    }
     match TABLE.get() {
         Some(t) => match t.get((addr.wrapping_sub(BASE) / 4) as usize) {
             Some(Some(f)) => f(ctx, mem),

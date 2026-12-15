@@ -14,6 +14,11 @@ JSON debugger (full reference: `AI-DEBUGGING.md` in the repo root):
 .\dist\GCRecompStudio.exe --cli debug <GAMEID> functions category=unfound
 .\dist\GCRecompStudio.exe --cli debug <GAMEID> test <0xADDR|name> [ingame]
 .\dist\GCRecompStudio.exe --cli debug <GAMEID> progress update
+.\dist\GCRecompStudio.exe --cli debug <GAMEID> tools run seconds=30 func=<f> state dump sdk mmio threads
+.\dist\GCRecompStudio.exe --cli debug <GAMEID> tools results [state|ring|missing|badmem|memwatch|sdk|mmio|threads|gx|snapshots|crash]
+.\dist\GCRecompStudio.exe --cli debug <GAMEID> tools mem <addr|symbol> [len=] [aram] [layout="u32 a; f32 b"]
+.\dist\GCRecompStudio.exe --cli debug <GAMEID> tools addmissing
+.\dist\GCRecompStudio.exe --cli debug <GAMEID> tools dolphin [dolphin=<Dolphin.exe>]
 ```
 
 How to work:
@@ -26,6 +31,10 @@ How to work:
    function it names with `function`, and compare its Rust with the assembly, the
    Ghidra C and the machine code. Use `test <addr>` to check it
    (and `test <addr> ingame` to watch it run); a FAIL line says what is wrong.
+   For a wrong result, record the CPU state around it (`tools run func=<f> state dump`)
+   and compare it with Dolphin (`tools dolphin`). For a crash, read the call ring and
+   backtrace (`tools results crash`). For a hang, use `threads` (deadlocks) and `mmio`
+   (polling loops). For bad graphics, dump a frame (`gx=<frame>:1`). See AI-DEBUGGING.md.
 4. Sort each issue into one of three groups:
    - **KNOWN**: it matches a hint or a known pattern.
    - **SEEN**: the log shows it.

@@ -35,19 +35,38 @@ fn ram_put<const N: usize>(m: &mut MemoryManager, a: u32, v: [u8; N]) -> bool {
     }
 }
 
+#[inline(always)]
+fn watching() -> bool {
+    super::tools::MEM_HOOK.load(AtomicOrdering::Relaxed)
+}
+
 #[inline]
 pub fn r8(m: &MemoryManager, a: u32) -> u32 {
-    match ram_get::<1>(m, a) {
+    let v = match ram_get::<1>(m, a) {
         Some(b) => b[0] as u32,
-        None => m.read_u8(a).unwrap_or(0) as u32,
+        None => m.read_u8(a).unwrap_or_else(|_| {
+            super::tools::bad_access(a, 1, false);
+            0
+        }) as u32,
+    };
+    if watching() {
+        super::tools::mem_access(a, 1, false, v as u64, 0);
     }
+    v
 }
 #[inline]
 pub fn r16(m: &MemoryManager, a: u32) -> u32 {
-    match ram_get::<2>(m, a) {
+    let v = match ram_get::<2>(m, a) {
         Some(b) => u16::from_be_bytes(b) as u32,
-        None => m.read_u16(a).unwrap_or(0) as u32,
+        None => m.read_u16(a).unwrap_or_else(|_| {
+            super::tools::bad_access(a, 2, false);
+            0
+        }) as u32,
+    };
+    if watching() {
+        super::tools::mem_access(a, 2, false, v as u64, 0);
     }
+    v
 }
 #[inline]
 pub fn r16s(m: &MemoryManager, a: u32) -> u32 {
@@ -55,27 +74,46 @@ pub fn r16s(m: &MemoryManager, a: u32) -> u32 {
 }
 #[inline]
 pub fn r32(m: &MemoryManager, a: u32) -> u32 {
-    match ram_get::<4>(m, a) {
+    let v = match ram_get::<4>(m, a) {
         Some(b) => u32::from_be_bytes(b),
-        None => m.read_u32(a).unwrap_or(0),
+        None => m.read_u32(a).unwrap_or_else(|_| {
+            super::tools::bad_access(a, 4, false);
+            0
+        }),
+    };
+    if watching() {
+        super::tools::mem_access(a, 4, false, v as u64, 0);
     }
+    v
 }
 #[inline]
 pub fn w8(m: &mut MemoryManager, a: u32, v: u32) {
-    if !ram_put(m, a, [v as u8]) {
-        let _ = m.write_u8(a, v as u8);
+    if watching() {
+        let old = ram_get::<1>(m, a).map_or(0, |b| b[0] as u64);
+        super::tools::mem_access(a, 1, true, v as u8 as u64, old);
+    }
+    if !ram_put(m, a, [v as u8]) && m.write_u8(a, v as u8).is_err() {
+        super::tools::bad_access(a, 1, true);
     }
 }
 #[inline]
 pub fn w16(m: &mut MemoryManager, a: u32, v: u32) {
-    if !ram_put(m, a, (v as u16).to_be_bytes()) {
-        let _ = m.write_u16(a, v as u16);
+    if watching() {
+        let old = ram_get::<2>(m, a).map_or(0, |b| u16::from_be_bytes(b) as u64);
+        super::tools::mem_access(a, 2, true, v as u16 as u64, old);
+    }
+    if !ram_put(m, a, (v as u16).to_be_bytes()) && m.write_u16(a, v as u16).is_err() {
+        super::tools::bad_access(a, 2, true);
     }
 }
 #[inline]
 pub fn w32(m: &mut MemoryManager, a: u32, v: u32) {
-    if !ram_put(m, a, v.to_be_bytes()) {
-        let _ = m.write_u32(a, v);
+    if watching() {
+        let old = ram_get::<4>(m, a).map_or(0, |b| u32::from_be_bytes(b) as u64);
+        super::tools::mem_access(a, 4, true, v as u64, old);
+    }
+    if !ram_put(m, a, v.to_be_bytes()) && m.write_u32(a, v).is_err() {
+        super::tools::bad_access(a, 4, true);
     }
 }
 #[inline]
@@ -84,10 +122,17 @@ pub fn lfs(m: &MemoryManager, a: u32) -> f64 {
 }
 #[inline]
 pub fn lfd(m: &MemoryManager, a: u32) -> f64 {
-    match ram_get::<8>(m, a) {
-        Some(b) => f64::from_be_bytes(b),
-        None => f64::from_bits(m.read_u64(a).unwrap_or(0)),
+    let v = match ram_get::<8>(m, a) {
+        Some(b) => u64::from_be_bytes(b),
+        None => m.read_u64(a).unwrap_or_else(|_| {
+            super::tools::bad_access(a, 8, false);
+            0
+        }),
+    };
+    if watching() {
+        super::tools::mem_access(a, 8, false, v, 0);
     }
+    f64::from_bits(v)
 }
 #[inline]
 pub fn stfs(m: &mut MemoryManager, a: u32, v: f64) {
@@ -95,8 +140,12 @@ pub fn stfs(m: &mut MemoryManager, a: u32, v: f64) {
 }
 #[inline]
 pub fn stfd(m: &mut MemoryManager, a: u32, v: f64) {
-    if !ram_put(m, a, v.to_bits().to_be_bytes()) {
-        let _ = m.write_u64(a, v.to_bits());
+    if watching() {
+        let old = ram_get::<8>(m, a).map_or(0, u64::from_be_bytes);
+        super::tools::mem_access(a, 8, true, v.to_bits(), old);
+    }
+    if !ram_put(m, a, v.to_bits().to_be_bytes()) && m.write_u64(a, v.to_bits()).is_err() {
+        super::tools::bad_access(a, 8, true);
     }
 }
 

@@ -4,6 +4,7 @@ pub mod hle;
 pub mod memory;
 pub mod ppc;
 pub mod sdk;
+pub mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -166,6 +167,8 @@ pub fn missing_call(addr: u32) {
             "missing function 0x{addr:08X} called from 0x{:08X} (not recompiled)",
             last_call()
         );
+        drop(g);
+        tools::on_missing(addr, last_call());
     }
 }
 

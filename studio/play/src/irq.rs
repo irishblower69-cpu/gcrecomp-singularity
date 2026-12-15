@@ -119,6 +119,13 @@ pub fn deliver(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
         any = true;
         match e {
             Entry::Call(p, _) => {
+                if p.callback != 0 {
+                    crate::dbgtools::thread_event(&format!(
+                        "\"ev\":\"callback\",\"func\":{:?},\"r3\":\"{:08X}\"",
+                        gcrecomp_core::runtime::tools::name(p.callback),
+                        p.r3
+                    ));
+                }
                 if let Some(f) = p.before {
                     f(mem, p.r3, p.r4);
                 }
@@ -128,6 +135,11 @@ pub fn deliver(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
             }
             Entry::Os(n, before) => {
                 let handler = r32(mem, HANDLER_TABLE + 4 * n);
+                crate::dbgtools::thread_event(&format!(
+                    "\"ev\":\"irq\",\"n\":{n},\"irq\":{:?},\"handler\":{:?}",
+                    crate::dbgtools::irq_name(n),
+                    if handler == 0 { "(none)".to_string() } else { gcrecomp_core::runtime::tools::name(handler) }
+                ));
                 if handler != 0 {
                     if let Some(f) = before {
                         f(mem);

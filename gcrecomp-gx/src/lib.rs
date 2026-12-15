@@ -16,6 +16,7 @@
 //! use [`phys`] to index the 24 MB MEM1 slice (`MemoryManager::ram_slice`).
 
 pub mod fifo;
+pub mod inspect;
 pub mod state;
 pub mod tev;
 pub mod texture;

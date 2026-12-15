@@ -46,6 +46,9 @@ pub struct FifoProcessor {
     pending: Vec<u8>,
     /// Bitset of unknown opcodes already logged.
     warned: [u64; 4],
+    /// Command log for the GX dumper (debug tools): one line per command
+    /// while `Some`. Display-list contents are indented.
+    pub trace: Option<Vec<String>>,
 }
 
 impl Default for FifoProcessor {
@@ -60,6 +63,7 @@ impl FifoProcessor {
             state: Arc::new(GxState::new()),
             pending: Vec::new(),
             warned: [0; 4],
+            trace: None,
         }
     }
 
@@ -96,7 +100,17 @@ impl FifoProcessor {
         let mut pos = 0;
         while pos < data.len() {
             match self.step(&data[pos..], ram, draws, events, in_dl) {
-                Step::Done(n) => pos += n,
+                Step::Done(n) => {
+                    if self.trace.is_some() {
+                        let line = crate::inspect::describe_command(&data[pos..], n, &self.state);
+                        if let Some(t) = self.trace.as_mut() {
+                            if t.len() < 200_000 {
+                                t.push(if in_dl { format!("    {line}") } else { line });
+                            }
+                        }
+                    }
+                    pos += n
+                }
                 Step::Incomplete => break,
             }
         }

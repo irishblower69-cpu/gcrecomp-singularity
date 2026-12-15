@@ -18,6 +18,7 @@ mod aram;
 mod audio;
 mod boot;
 mod card;
+mod dbgtools;
 mod disc;
 mod dtk;
 mod gx_host;
@@ -215,6 +216,13 @@ fn install_hooks() {
     info!("SDK replacements for this game ({}): {}", list.len(), list.join(" "));
     let n = recompiled::install_hooks(&hooks);
     info!("HLE: installed {n} hooks");
+    // Debug tools (Debug > Tools in the studio): names, a way to run one
+    // function for the CPU-state tool, snapshot parts.
+    gcrecomp_core::runtime::tools::set_symbols(recompiled::active().symbols);
+    gcrecomp_core::runtime::tools::set_dispatch(|a, c, m| {
+        let _ = recompiled::call_function_by_address(a, c, m);
+    });
+    dbgtools::init();
 }
 
 /// Work done whenever the CPU reaches an interrupt point or idles: hand GPU
@@ -228,6 +236,7 @@ pub fn idle_tick(ctx: &mut CpuContext, mem: &mut MemoryManager, idle: bool) {
     if retrace {
         settings::apply_patch_data(mem);
     }
+    gcrecomp_core::runtime::tools::poll_snapshot(ctx, mem);
     alarm::poll();
     audio::pump(ctx, mem);
 }
@@ -327,6 +336,12 @@ impl ApplicationHandler for App {
                         }
                         return;
                     }
+                    PhysicalKey::Code(KeyCode::F5) => {
+                        if pressed {
+                            dbgtools::request_snapshot();
+                        }
+                        return;
+                    }
                     _ => {}
                 }
                 input::on_key(event.physical_key, event.state.is_pressed());
@@ -406,6 +421,7 @@ fn main() -> Result<()> {
             "PANIC in function 0x{:08X}: {info}",
             gcrecomp_core::runtime::last_call()
         );
+        gcrecomp_core::runtime::tools::on_crash(&info.to_string());
         default_hook(info);
     }));
     settings::get();

@@ -16,6 +16,9 @@ fn poke_u32(mem: &mut MemoryManager, addr: u32, v: u32) {
 }
 
 pub fn write(mem: &mut MemoryManager, addr: u32, value: u32, size: u32) {
+    if crate::dbgtools::mmio_on() {
+        crate::dbgtools::mmio(addr, size, true, Some(value));
+    }
     if (0xCC00_5000..0xCC00_5200).contains(&addr) {
         write_dsp(mem, addr, size);
         return;
@@ -65,6 +68,14 @@ fn aram_dma(mem: &mut MemoryManager) {
 
 /// Register reads that must reflect hardware state rather than the last write.
 pub fn read(addr: u32, size: u32) -> Option<u32> {
+    let v = read_hw(addr, size);
+    if crate::dbgtools::mmio_on() {
+        crate::dbgtools::mmio(addr, size, false, v);
+    }
+    v
+}
+
+fn read_hw(addr: u32, size: u32) -> Option<u32> {
     match addr {
         // ARAM controller always reports ready.
         AR_MODE => Some(1),

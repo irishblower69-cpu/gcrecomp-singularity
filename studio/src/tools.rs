@@ -147,7 +147,7 @@ pub const DEPS: &[Dep] = &[
         key: "gcloader",
         name: "Ghidra GameCube Loader",
         version: "master (built against your Ghidra)",
-        purpose: "Gekko/Broadway CPU language and DOL loader for Ghidra, so paired-single code decompiles cleanly",
+        purpose: "Gekko/Broadway CPU and DOL loader for Ghidra, so paired-single code decompiles cleanly",
         need: Need::Decompile,
         size: "0.2 MB (Gradle, 140 MB, is fetched once when it is built)",
         sites: &["https://github.com/Cuyler36/Ghidra-GameCube-Loader"],
@@ -251,7 +251,7 @@ pub fn tools_dir(root: &Path) -> PathBuf {
 }
 
 /// First file named `name` under `dir` (a few levels deep).
-fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+pub(crate) fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
     let rd = fs::read_dir(dir).ok()?;
     let mut dirs = Vec::new();
     for e in rd.flatten() {

@@ -12,6 +12,7 @@
 
 mod debug;
 mod debug_ui;
+mod dbgtools_ui;
 mod functions_ui;
 mod disc;
 mod gcdata;
@@ -21,6 +22,7 @@ mod ops;
 mod programs;
 mod source;
 mod tools;
+mod toolsrun;
 
 use eframe::egui::{self, Color32, RichText};
 use jobs::Ctx;
@@ -143,6 +145,7 @@ enum DebugView {
     Issues,
     Functions,
     Run,
+    Tools,
 }
 
 /// The Debug page's state.
@@ -161,6 +164,7 @@ struct DebugState {
     /// Code of the selected function: (addr, rust, asm, c, machine code).
     code: Option<(u32, String, Option<String>, Option<String>, Option<String>)>,
     reload_after_job: bool,
+    tools: dbgtools_ui::ToolsUi,
 }
 
 fn open_path(p: &Path) {
@@ -1179,6 +1183,11 @@ impl eframe::App for App {
                 } else {
                     self.dbg.view = DebugView::Issues;
                 }
+            }
+            if self.dbg.tools.reload_after_job {
+                self.dbg.tools.reload_after_job = false;
+                self.dbg.tools.run = None;
+                self.dbg.view = DebugView::Tools;
             }
             if self.fx.reload_progress {
                 self.fx.reload_progress = false;

@@ -93,6 +93,37 @@ impl Sched {
     }
 }
 
+/// Every thread, one per line (debug tools: thread log, snapshots, deadlocks).
+fn describe_sched(s: &Sched) -> String {
+    let mut out = String::new();
+    for t in &s.threads {
+        let state = match t.state {
+            State::Ready => "ready".to_string(),
+            State::Running => "running".to_string(),
+            State::Waiting(q) => format!("waiting on queue {q:08X}"),
+            State::Dead => "dead".to_string(),
+        };
+        out += &format!(
+            "{:08X} prio {} {}{}{}\n",
+            t.addr,
+            t.prio,
+            state,
+            if t.suspend > 0 { format!(", suspended x{}", t.suspend) } else { String::new() },
+            if t.addr == s.current { "  <- current" } else { "" }
+        );
+    }
+    out
+}
+
+/// Thread list for snapshots.
+pub fn describe() -> String {
+    let g = lock();
+    match g.as_ref() {
+        Some(s) => describe_sched(s),
+        None => "scheduler not started (one thread)\n".into(),
+    }
+}
+
 static SCHED: Mutex<Option<Sched>> = Mutex::new(None);
 static BATON: Condvar = Condvar::new();
 /// Emulated memory, shared by all game threads (only the baton holder uses it).
@@ -161,6 +192,15 @@ fn write_state(mem: &mut MemoryManager, t: &Thread) {
 /// Give the baton to `to` and block until it comes back to this thread.
 fn hand_over(mut g: MutexGuard<'static, Option<Sched>>, mem: &mut MemoryManager, to: u32) {
     let my = me();
+    crate::dbgtools::thread_ran();
+    if my != to && crate::dbgtools::threads_on() {
+        let s = g.as_ref().unwrap();
+        crate::dbgtools::thread_event(&format!(
+            "\"ev\":\"switch\",\"from\":\"{my:08X}\",\"to\":\"{to:08X}\",\"func\":{:?},\"threads\":{:?}",
+            gcrecomp_core::runtime::tools::name(gcrecomp_core::runtime::last_call()),
+            describe_sched(s)
+        ));
+    }
     {
         let s = g.as_mut().unwrap();
         if let Some(t) = s.find(to) {
@@ -192,7 +232,9 @@ fn reschedule(ctx: &mut CpuContext, mem: &mut MemoryManager) {
             hand_over(g, mem, next);
             return;
         }
+        let d = describe_sched(s);
         drop(g);
+        crate::dbgtools::idle_without_threads(|| d);
         idle(ctx, mem);
     }
 }
@@ -268,6 +310,12 @@ fn wake(mem: &mut MemoryManager, queue: u32) -> bool {
         let t = &*t;
         write_state(mem, t);
     }
+    if !woke.is_empty() {
+        crate::dbgtools::thread_event(&format!(
+            "\"ev\":\"wake\",\"queue\":\"{queue:08X}\",\"threads\":{:?}",
+            woke.iter().map(|a| format!("{a:08X}")).collect::<Vec<_>>()
+        ));
+    }
     // The SDK's queue head/tail are empty again.
     w32(mem, queue, 0);
     w32(mem, queue + 4, 0);
@@ -282,11 +330,16 @@ fn spawn(addr: u32, entry: u32, param: u32, stack: u32, parent: &CpuContext) {
     ctx.lr = 0;
     let n = SPAWNED.fetch_add(1, Ordering::Relaxed) + 1;
     log::info!("[sched] thread {addr:#010x} starts at {entry:#010x} (stack {stack:#010x})");
+    crate::dbgtools::thread_event(&format!(
+        "\"ev\":\"create\",\"thread\":\"{addr:08X}\",\"entry\":\"{entry:08X}\",\"name\":{:?},\"stack\":\"{stack:08X}\"",
+        gcrecomp_core::runtime::tools::name(entry)
+    ));
     let r = std::thread::Builder::new()
         .name(format!("game thread {n}"))
         .stack_size(THREAD_STACK)
         .spawn(move || {
             ME.with(|m| m.set(addr));
+            gcrecomp_core::runtime::tools::set_thread(addr);
             // Wait for the baton.
             {
                 let mut g = lock();
@@ -323,6 +376,7 @@ fn spawn(addr: u32, entry: u32, param: u32, stack: u32, parent: &CpuContext) {
 /// The running thread ends with `val`; never returns to it.
 fn exit_current(ctx: &mut CpuContext, mem: &mut MemoryManager, val: u32) -> ! {
     let my = me();
+    crate::dbgtools::thread_event(&format!("\"ev\":\"exit\",\"thread\":\"{my:08X}\",\"value\":\"{val:08X}\""));
     {
         let mut g = lock();
         let s = ensure(&mut g, mem);
@@ -461,6 +515,10 @@ fn os_sleep_thread(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
         let mut g = lock();
         let s = ensure(&mut g, mem);
         let my = me();
+        crate::dbgtools::thread_event(&format!(
+            "\"ev\":\"sleep\",\"thread\":\"{my:08X}\",\"queue\":\"{queue:08X}\",\"func\":{:?}",
+            gcrecomp_core::runtime::tools::name(ctx.lr.wrapping_sub(4))
+        ));
         if let Some(t) = s.find(my) {
             t.state = State::Waiting(queue);
             let t = &*t;

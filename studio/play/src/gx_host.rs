@@ -422,6 +422,7 @@ impl GxCore {
             copies: std::mem::take(&mut self.copies),
         };
         self.clear_next = clear_after;
+        self.gx_debug_frame_end();
         self.frames += 1;
         self.frame_count.store(self.frames, Ordering::Relaxed);
         // Drop the frame if the worker is behind rather than stall the game,
@@ -434,6 +435,36 @@ impl GxCore {
         self.frame_hashes.clear();
         if self.tex_cache.len() > 4096 {
             self.tex_cache.clear();
+        }
+    }
+
+    /// Debug tools: finish this frame's GX dump, arm the next one, and keep the
+    /// GPU-state text current for snapshots.
+    fn gx_debug_frame_end(&mut self) {
+        if gcrecomp_core::runtime::tools::dir().is_none() {
+            return;
+        }
+        if let Some(lines) = self.fifo.trace.take() {
+            let text = format!(
+                "GX frame {}: {} commands, {} draws\n\n== FIFO commands ==\n{}\n\n== GPU state at the end of the frame ==\n{}",
+                self.frames,
+                lines.len(),
+                lines.iter().filter(|l| l.trim_start().starts_with("DRAW")).count(),
+                lines.join("\n"),
+                gcrecomp_gx::inspect::describe_state(&self.fifo.state)
+            );
+            gcrecomp_core::runtime::tools::write_file(&format!("gx-frame-{:05}.txt", self.frames), &text);
+            log::info!("[gx] dumped frame {}", self.frames);
+        }
+        if let Some((first, count)) = crate::dbgtools::gx_dump_range() {
+            let next = self.frames + 1;
+            if next >= first && next < first + count {
+                self.fifo.trace = Some(Vec::new());
+            }
+        }
+        if self.frames % 30 == 0 {
+            *crate::dbgtools::GX_STATE.lock().unwrap_or_else(|e| e.into_inner()) =
+                gcrecomp_gx::inspect::describe_state(&self.fifo.state);
         }
     }
 

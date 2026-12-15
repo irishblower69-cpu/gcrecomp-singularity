@@ -48,6 +48,7 @@ impl App {
         );
         self.dbg.analysis = Some(debug::Analysis::load(paths, &crate::ops::runtime_hooks()));
         self.fx.rows = None;
+        self.dbg.tools.run = None;
         self.fx.progress = self.dbg.analysis.as_ref().and_then(|a| a.load_progress());
         self.dbg.code = None;
         if let Some(sel) = self.dbg.selected {
@@ -157,6 +158,7 @@ impl App {
                 (DebugView::Issues, "Issues"),
                 (DebugView::Functions, "Functions"),
                 (DebugView::Run, "Run & log"),
+                (DebugView::Tools, "Tools"),
             ] {
                 if ui.selectable_label(self.dbg.view == v, RichText::new(name).size(15.0)).clicked() {
                     self.dbg.view = v;
@@ -165,6 +167,10 @@ impl App {
         });
         ui.separator();
 
+        if self.dbg.view == DebugView::Tools {
+            self.dbg_tools(ui);
+            return;
+        }
         let mut goto: Option<u32> = None;
         let mut run_now = false;
         ui.columns(2, |c| {
@@ -172,6 +178,7 @@ impl App {
                 DebugView::Issues => self.dbg_issues(&mut c[0], &mut goto),
                 DebugView::Functions => self.dbg_functions(&mut c[0], &mut goto),
                 DebugView::Run => run_now = self.dbg_run_panel(&mut c[0], &mut goto),
+                DebugView::Tools => {}
             }
             self.dbg_detail(&mut c[1], &mut goto);
         });

@@ -97,6 +97,55 @@ logs every entry into one function (`GCRECOMP_WATCH_N` sets how many; default 10
 count, which lets you get past menus with no human. `screenshots` saves a PNG
 every 300 frames next to the log, so you can check what's on screen.
 
+## Debug tools (Debug > Tools)
+
+The Debug page's **Tools** view, and `debug <ID> tools ...` on the command line,
+run the game with runtime debug tools on and read what they wrote. Each run gets
+a folder `debug\logs\run-<time>.tools` (`GCRECOMP_TOOLS_DIR`) next to its log.
+
+| Tool | Switch (set by the Tools form) | Output |
+|---|---|---|
+| CPU state inspector / diff: r0-31, f0-31 as ps0/ps1, CR, LR, CTR, XER, FPSCR, MSR, GQR0-7 decoded, before and after one call, plus the RAM it changed | `GCRECOMP_STATE=addr[:hit]` | state.jsonl |
+| Dolphin lockstep compare: stops the original at the same function/hit through Dolphin's GDB stub and diffs registers and memory | `tools dolphin` | dolphin-compare.json |
+| Paired-single / GQR view | part of the CPU state | state.jsonl |
+| Unmapped indirect jumps (bctr/blrl/function pointers): target, caller, LR, backtrace; "Add to symbols.txt" | always on in a tools run | missing.jsonl |
+| Memory viewer (MEM1 and ARAM, big-endian, typed + struct layouts) and snapshot diff | snapshots | snap-*/ram.bin, aram.bin |
+| Guard checks: out-of-bounds/unmapped/null/physical-address accesses, log or crash at the first | `GCRECOMP_STRICT_MEM=1` or `=stop` | badmem.jsonl |
+| Memory watchpoints (read/write) with backtraces | `GCRECOMP_MEMWATCH=addr[:len][:rw],...` (r, w or rw) | memwatch.jsonl |
+| Stack unwinder: LR + r1 back chain to symbol names | in every backtrace | |
+| Symbol resolver: name+offset everywhere | always | |
+| Call ring buffer: last N calls (time, thread, PC, r3-r6, LR), dumped at a crash | `GCRECOMP_RING=N` | ring.txt, ring-crash.txt |
+| Function override / hot swap without a rebuild: skip a function and return r3 | `GCRECOMP_SKIP=addr[=r3],...` | overrides.txt |
+| SDK call logger (OS, DVD, VI, PAD, AI, AR, ARQ, CARD, GX, EXI, SI, DSP, AX, DTK) | `GCRECOMP_SDK_LOG=1` | sdk.jsonl, sdk-counts.txt |
+| GX FIFO dumper/decoder: every command of a frame | `GCRECOMP_GX_DUMP=frame[:count]` | gx-frame-NNNNN.txt |
+| GX state: TEV stages as formulas, textures, blend, depth, alpha test, scissor, viewport, vertex format; RenderDoc markers per draw | the dump; `GCRECOMP_GX_MARKERS=1` | gx-frame-*.txt, snap-*/gx-state.txt |
+| MMIO monitor: reads/writes per register and function, polling loops | `GCRECOMP_MMIO_LOG=1` | mmio.jsonl, mmio.txt |
+| Threads & interrupts: switches, sleeps, wakes, IRQs, alarms, deadlock (nothing runnable for 3 s) | `GCRECOMP_THREAD_LOG=1` | threads.jsonl |
+| Input recorder / playback (also Dolphin .dtm) | `GCRECOMP_INPUT_RECORD=file` (or `1`), `GCRECOMP_INPUT_PLAY=file` | input.gcin |
+| Snapshots: RAM, ARAM, registers, backtrace, call ring, GX state, threads, MMIO | `GCRECOMP_DUMP_AT=addr[:hit]`, F5 in the game window, every crash | snap-NNN-label/ |
+
+```powershell
+$s = ".\dist\GCRecompStudio.exe"
+& $s --cli debug GUNE5D tools run seconds=30 func=OSInitAlarm state dump sdk mmio
+& $s --cli debug GUNE5D tools results state
+& $s --cli debug GUNE5D tools results missing
+& $s --cli debug GUNE5D tools mem 80003100 len=64 layout="u32 a; f32 b"
+& $s --cli debug GUNE5D tools addmissing
+& $s --cli debug GUNE5D tools dolphin dolphin="C:\Dolphin\Dolphin.exe" mem=80123450:64
+```
+
+Limits, honestly:
+
+- **Snapshots can't be loaded back.** A recompiled game's threads run on the PC's own stack, so a
+  snapshot is for reading and diffing, not a save state.
+- **Guard checks** are bounds checks on every memory access, not OS guard pages: they
+  catch addresses outside the GameCube's memory map, not overruns inside RAM.
+- **Dolphin compare** needs a Dolphin build with the GDB stub (`GDBPort`). Release builds
+  may not have it; the tool says so if it can't connect.
+- **.rel modules** aren't loaded by the runtime, so the resolver only knows the DOL's symbols.
+- The **CPU state** tool runs the function once between the two dumps, inside the game
+  at its real call, so the "after" is that real call's result.
+
 ## A typical loop
 
 ```powershell

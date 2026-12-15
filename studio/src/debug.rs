@@ -893,6 +893,9 @@ pub struct RunOptions {
     pub screenshots: bool,
     /// RUST_LOG filter, e.g. "debug" (default "info").
     pub log_level: String,
+    /// Give the run a debug-tools folder (run-<t>.tools beside the log):
+    /// GCRECOMP_TOOLS_DIR, read by Debug > Tools.
+    pub tools: bool,
 }
 
 /// Runs game.exe with the options, saves its log, returns the log's path.
@@ -931,6 +934,12 @@ pub fn run(ctx: &Ctx, paths: &Paths, o: &RunOptions) -> Result<PathBuf, String> 
     if !o.autopress.trim().is_empty() {
         cmd.env("GCRECOMP_AUTOPRESS", o.autopress.trim());
         shown.push(format!("GCRECOMP_AUTOPRESS={}", o.autopress.trim()));
+    }
+    if o.tools {
+        let td = log_path.with_extension("tools");
+        fs::create_dir_all(&td).map_err(|e| e.to_string())?;
+        cmd.env("GCRECOMP_TOOLS_DIR", &td);
+        shown.push("tools".into());
     }
     if o.screenshots {
         let shots = log_path.with_extension("shots");
@@ -1181,6 +1190,7 @@ pub fn cli(root: &Path, rec_out: &Path, dec_out: &Path, args: &[String]) -> i32 
                 Err(e) => return fail(e),
             }
         }
+        "tools" => return crate::toolsrun::cli(&a, rest),
         _ => {
             out(help_json(&games));
             return 1;
@@ -1203,6 +1213,12 @@ fn help_json(games: &[Game]) -> Value {
             "log": "issues, call trace and hot functions of the last run",
             "run [seconds=30] [SWITCH ...] [NAME=VALUE ...] [autopress=600:START,900:A] [screenshots] [log=debug]": "run game.exe, save the log, return its issues",
             "switches": "debug switches for run",
+            "tools run [seconds=30] [func=<name|addr>] [hit=1] [state] [dump] [watch] [ring=2000] [mem=addr:len:r|w|rw,...] [strict=0|1|stop] [sdk] [mmio] [threads] [gx=frame:count] [markers] [skip=name[=r3],...] [record] [play=<.gcin|.dtm>] [autopress=...] [NAME=VALUE ...]": "run with the runtime debug tools (CPU state before/after with paired singles and GQRs, call ring, stack backtraces, memory watchpoints, guard checks, missing indirect targets, SDK call log, MMIO monitor, thread/interrupt log with deadlock detection, GX FIFO dump + TEV/texture state, snapshots, overrides, input record/replay); returns a summary",
+            "tools results [summary|state|ring|memwatch|badmem|missing|sdk|mmio|threads|gx|snapshots|crash] [dir=<run-*.tools>]": "read the latest tools run (or dir=)",
+            "tools mem <addr|symbol> [len=256] [aram] [snap=N] [layout=\"u32 a; f32 b\"]": "hex + typed view of memory in a snapshot (default: the latest)",
+            "tools diff <snapA> <snapB>": "RAM ranges that differ between two snapshots (numbers as listed)",
+            "tools addmissing": "add every missing indirect target of the latest tools run to symbols.txt",
+            "tools dolphin [dolphin=<Dolphin.exe>] [port=2345] [mem=addr:len,...]": "run the original in Dolphin (GDB stub), stop at the 'state' function/hit of the latest tools run and diff registers (and memory) against ours",
         },
     })
 }

@@ -57,6 +57,12 @@ pub fn poll() {
             keep.push(a);
             continue;
         }
+        crate::dbgtools::thread_event(&format!(
+            "\"ev\":\"alarm\",\"alarm\":\"{:08X}\",\"handler\":{:?},\"periodic\":{}",
+            a.addr,
+            gcrecomp_core::runtime::tools::name(a.handler),
+            a.period > 0
+        ));
         crate::irq::raise(crate::irq::Pending {
             callback: a.handler,
             r3: a.addr,

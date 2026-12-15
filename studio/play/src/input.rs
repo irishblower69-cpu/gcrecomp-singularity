@@ -547,7 +547,8 @@ fn poll_ports() -> [Pad; 4] {
 /// substick x/y, trigger L/R, analog A/B, err). Returns the rumble mask (none).
 pub fn pad_read(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
     let base = ctx.gpr[3];
-    let pads = poll_ports();
+    let mut pads = poll_ports();
+    crate::dbgtools::input(&mut pads);
     for (i, p) in pads.iter().enumerate() {
         CONNECTED[i].store(p.connected, Ordering::Relaxed);
         let a = base + 12 * i as u32;

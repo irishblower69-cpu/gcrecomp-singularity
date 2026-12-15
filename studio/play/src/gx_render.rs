@@ -1053,7 +1053,12 @@ impl GxRenderer {
         let (fw, fh) = (tw as f32, th as f32);
         pass.set_vertex_buffer(0, vbuf.slice(..));
         let mut last_scissor = None;
-        for p in draws {
+        let markers = crate::dbgtools::gx_markers();
+        for (draw_no, p) in draws.iter().enumerate() {
+            if markers {
+                // Shows up per draw in RenderDoc / PIX captures.
+                pass.insert_debug_marker(&format!("GX draw {draw_no}: {} vertices", p.count));
+            }
             if last_scissor != Some(p.scissor) {
                 last_scissor = Some(p.scissor);
                 let [x, y, w, h] = p.scissor;

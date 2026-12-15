@@ -189,7 +189,7 @@ pub fn wrapper(progs: &[(String, String, String)]) -> String {
           /// Called at the top of every generated function.\n\
           #[inline(always)]\n\
           pub fn hook(addr: u32, ctx: &mut CpuContext, memory: &mut MemoryManager) -> bool {\n    \
-          gcrecomp_core::runtime::hle::watch_check(addr, ctx);\n    \
+          if gcrecomp_core::runtime::tools::enter(addr, ctx, memory) {\n        return true;\n    }\n    \
           let p = HOOKS.load(Ordering::Acquire);\n    if p.is_null() {\n        return false;\n    }\n    \
           match unsafe { &*p }.get((addr.wrapping_sub(HOOK_BASE) / 4) as usize) {\n        \
           Some(Some(f)) => f(ctx, memory),\n        _ => false,\n    }\n}\n";
