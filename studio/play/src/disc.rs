@@ -166,6 +166,8 @@ fn read_async(mem: &mut MemoryManager, block: u32, addr: u32, len: u32, abs: u32
     let _ = mem.write_u32(block + CB_OFFSET, abs);
     let n = dma(mem, addr, len, abs);
     let _ = mem.write_u32(block + CB_TRANSFERRED, n);
+    // A read that continues where the last one ended needs no seek.
+    let sequential = LAST_END.swap(abs.wrapping_add(len), std::sync::atomic::Ordering::Relaxed) == abs;
     let result = if n == len { n } else { u32::MAX }; // -1 = DVD_RESULT_FATAL_ERROR
     // Report completion after a drive-like delay (seek + transfer). Audio
     // engines stream from disc and set up loops between a read's start and
@@ -178,17 +180,22 @@ fn read_async(mem: &mut MemoryManager, block: u32, addr: u32, len: u32, abs: u32
             r4: block,
             before: Some(mark_done),
         },
-        read_delay(len),
+        read_delay(len, sequential),
     );
 }
 
-/// Seek ~5.5 ms plus transfer at ~16 MB/s (`GCRECOMP_FAST_DVD=1`: none).
-fn read_delay(len: u32) -> std::time::Duration {
+/// Disc offset just past the last read (for the seek time).
+static LAST_END: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Seek ~5.5 ms (not for a sequential read) plus transfer at ~16 MB/s
+/// (`GCRECOMP_FAST_DVD=1`: none).
+fn read_delay(len: u32, sequential: bool) -> std::time::Duration {
     static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *FAST.get_or_init(|| std::env::var("GCRECOMP_FAST_DVD").is_ok()) {
         return std::time::Duration::ZERO;
     }
-    std::time::Duration::from_micros(5_500 + len as u64 / 16)
+    let seek = if sequential { 0 } else { 5_500 };
+    std::time::Duration::from_micros(seek + 250 + len as u64 / 16)
 }
 
 /// BOOL DVDReadAsyncPrio(DVDFileInfo*, void* addr, s32 len, s32 offset, DVDCallback, s32 prio)
@@ -406,17 +413,47 @@ pub fn deliver_callbacks(ctx: &mut CpuContext, mem: &mut MemoryManager) {
     crate::irq::deliver(ctx, mem);
 }
 
-/// s32 DVDGetCommandBlockStatus(const DVDCommandBlock*): deliver, then report.
+/// s32 DVDGetCommandBlockStatus(const DVDCommandBlock*): report the state.
+///
+/// Games wait for a read by calling this in a loop (Gauntlet's sDvdReadSync).
+/// Each call is an interrupt point: timers, VI, audio and GX are serviced and
+/// a higher-priority thread an interrupt woke (the audio thread) runs, as on
+/// hardware where interrupts preempt the spinning thread. Without that the
+/// spinning thread starved everything else for the whole load. A long spin
+/// on a busy block sleeps until the read is due instead of burning a core.
 pub fn dvd_get_command_block_status(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static SPIN: AtomicU32 = AtomicU32::new(0);
+    static SPIN_BLOCK: AtomicU32 = AtomicU32::new(0);
     let block = ctx.gpr[3];
-    deliver_callbacks(ctx, mem);
-    ctx.gpr[3] = r32(mem, block + CB_STATE);
+    let lr = ctx.lr;
+    crate::irq::interrupt_point(ctx, mem);
+    // The thread may have been switched out and back: reload our arguments.
+    ctx.lr = lr;
+    let state = r32(mem, block + CB_STATE);
+    if state == STATE_BUSY {
+        let n = if SPIN_BLOCK.swap(block, Relaxed) == block { SPIN.fetch_add(1, Relaxed) + 1 } else {
+            SPIN.store(0, Relaxed);
+            0
+        };
+        if n >= 200 {
+            if let Some(due) = crate::irq::next_due() {
+                let wait = due.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(wait.min(std::time::Duration::from_millis(1)));
+            }
+        }
+    } else {
+        SPIN.store(0, Relaxed);
+    }
+    ctx.gpr[3] = state;
     true
 }
 
 /// s32 DVDGetDriveStatus(void): the drive is always idle.
 pub fn dvd_get_drive_status(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
-    deliver_callbacks(ctx, mem);
+    let lr = ctx.lr;
+    crate::irq::interrupt_point(ctx, mem);
+    ctx.lr = lr;
     ctx.gpr[3] = 0;
     true
 }
