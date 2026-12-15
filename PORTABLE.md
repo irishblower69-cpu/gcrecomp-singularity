@@ -17,7 +17,16 @@ launcher) in one folder. Nothing in it depends on where it sits or on whose PC i
    needs admin rights, so the Dependencies page downloads and opens Microsoft's
    installer. Click Yes in that installer, then press Re-check.
 5. Import your own GameCube disc image (ISO/GCM/RVZ/...) in **Library**.
-6. **Debug** shows every function's status (recompiled / runtime-replaced / stub /
+6. **Functions** lists every function as found, unfound (no working code, or called
+   by the game without being recompiled) or unmatched (code without a symbol
+   name). You can search them, and **Test function** checks one against the
+   original machine code. **Test in game** runs the game watching that function.
+   Each test shows its log in the tab and saves it to a file.
+   Its **Progress** view shows a bar for the whole game and one for each piece
+   (each source file, from the decompile's splits.txt). **Update progress**
+   recounts everything, tests every function, and shows what changed since the
+   last update. Click a piece to list its functions.
+7. **Debug** shows every function's status (recompiled / runtime-replaced / stub /
    missing), its Rust, assembly, Ghidra C and machine code, callers and callees,
    and the problems found in the generated code. **Run & log** starts game.exe with
    debug switches and sorts its log into issues that point at functions. AI agents

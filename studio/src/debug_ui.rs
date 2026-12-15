@@ -36,7 +36,7 @@ fn code_box(ui: &mut egui::Ui, id: &str, text: &str, height: f32) {
 }
 
 impl App {
-    fn dbg_load(&mut self) {
+    pub(crate) fn dbg_load(&mut self) {
         let Some(g) = self.game(&self.dbg.game).cloned() else {
             self.dbg.analysis = None;
             return;
@@ -47,6 +47,8 @@ impl App {
             std::path::Path::new(self.settings.dec_out.trim()),
         );
         self.dbg.analysis = Some(debug::Analysis::load(paths, &crate::ops::runtime_hooks()));
+        self.fx.rows = None;
+        self.fx.progress = self.dbg.analysis.as_ref().and_then(|a| a.load_progress());
         self.dbg.code = None;
         if let Some(sel) = self.dbg.selected {
             if self.dbg.analysis.as_ref().and_then(|a| a.func(sel)).is_none() {
@@ -67,12 +69,9 @@ impl App {
         self.dbg.selected = Some(addr);
     }
 
-    pub(crate) fn page_debug(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        ui.heading("Debug");
-        ui.label(RichText::new("Every function of a game with its status, generated Rust, assembly, Ghidra C and machine code; problems found in the generated code and in test runs, each pointing at the function it's about. AI agents can use the same data with GCRecompStudio.exe --cli debug (see AI-DEBUGGING.md).").color(DIM));
-        ui.add_space(4.0);
-
+    /// Game picker + Refresh shared by the Debug and Functions pages; loads
+    /// the analysis when the game changes.
+    pub(crate) fn dbg_pick_game(&mut self, ui: &mut egui::Ui, id: &str) {
         if self.dbg.game.is_empty() {
             if let Some(g) = self.games.first() {
                 self.dbg.game = g.id.clone();
@@ -84,7 +83,7 @@ impl App {
                 .game(&self.dbg.game)
                 .map(|g| g.label())
                 .unwrap_or_else(|| "Choose a game".into());
-            egui::ComboBox::from_id_salt("dbg_game")
+            egui::ComboBox::from_id_salt(id)
                 .width(360.0)
                 .selected_text(current)
                 .show_ui(ui, |ui| {
@@ -93,6 +92,8 @@ impl App {
                             reload = true;
                             self.dbg.selected = None;
                             self.dbg.history.clear();
+                            self.fx.selected = None;
+                            self.fx.report = None;
                         }
                     }
                 });
@@ -103,6 +104,15 @@ impl App {
         if reload {
             self.dbg_load();
         }
+    }
+
+    pub(crate) fn page_debug(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.heading("Debug");
+        ui.label(RichText::new("Every function of a game with its status, generated Rust, assembly, Ghidra C and machine code; problems found in the generated code and in test runs, each pointing at the function it's about. AI agents can use the same data with GCRecompStudio.exe --cli debug (see AI-DEBUGGING.md).").color(DIM));
+        ui.add_space(4.0);
+
+        self.dbg_pick_game(ui, "dbg_game");
         let Some(a) = &self.dbg.analysis else {
             ui.label(RichText::new("Add a game on the Library page, then recompile it.").color(DIM));
             return;

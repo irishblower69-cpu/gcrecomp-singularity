@@ -11,6 +11,9 @@ JSON debugger (full reference: `AI-DEBUGGING.md` in the repo root):
 .\dist\GCRecompStudio.exe --cli debug <GAMEID> run seconds=60 GCRECOMP_TRACE GCRECOMP_PROFILE
 .\dist\GCRecompStudio.exe --cli debug <GAMEID> issues error
 .\dist\GCRecompStudio.exe --cli debug <GAMEID> function <0xADDR|name>
+.\dist\GCRecompStudio.exe --cli debug <GAMEID> functions category=unfound
+.\dist\GCRecompStudio.exe --cli debug <GAMEID> test <0xADDR|name> [ingame]
+.\dist\GCRecompStudio.exe --cli debug <GAMEID> progress update
 ```
 
 How to work:
@@ -21,7 +24,8 @@ How to work:
    `screenshots` to see what's on screen.
 3. Work through the issues, errors first. Read each issue's `hint`. Open the
    function it names with `function`, and compare its Rust with the assembly, the
-   Ghidra C and the machine code.
+   Ghidra C and the machine code. Use `test <addr>` to check it
+   (and `test <addr> ingame` to watch it run); a FAIL line says what is wrong.
 4. Sort each issue into one of three groups:
    - **KNOWN**: it matches a hint or a known pattern.
    - **SEEN**: the log shows it.

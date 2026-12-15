@@ -1,0 +1,574 @@
+//! The Functions page: every function sorted into found / unfound / unmatched,
+//! search, and a per-function test with its log (analysis in debug.rs).
+
+use crate::debug::{self, Category, Verdict};
+use crate::{open_path, App, Page, ACCENT, BAD, DIM, OK};
+use eframe::egui::{self, Color32, RichText};
+
+const WARN: Color32 = Color32::from_rgb(235, 185, 90);
+
+/// The Functions page's state.
+pub(crate) struct FunctionsState {
+    /// None = all categories.
+    pub tab: Option<Category>,
+    pub search: String,
+    pub selected: Option<u32>,
+    pub report: Option<debug::TestReport>,
+    pub seconds: u32,
+    pub autopress: String,
+    /// Run the test again when the in-game run finishes.
+    pub retest_after_job: bool,
+    /// Cached rows of the loaded analysis (None = rebuild).
+    pub rows: Option<Vec<debug::Row>>,
+    /// Progress view instead of the list.
+    pub show_progress: bool,
+    pub progress: Option<debug::Progress>,
+    /// Read progress.json again when the running job finishes.
+    pub reload_progress: bool,
+    pub unit_filter: String,
+    /// Only pieces that aren't complete.
+    pub unfinished_only: bool,
+    /// List only this piece's functions (name, addresses).
+    pub unit_only: Option<(String, std::collections::HashSet<u32>)>,
+}
+
+impl Default for FunctionsState {
+    fn default() -> Self {
+        FunctionsState {
+            tab: None,
+            search: String::new(),
+            selected: None,
+            report: None,
+            seconds: 30,
+            autopress: String::new(),
+            retest_after_job: false,
+            rows: None,
+            show_progress: false,
+            progress: None,
+            reload_progress: false,
+            unit_filter: String::new(),
+            unfinished_only: false,
+            unit_only: None,
+        }
+    }
+}
+
+fn category_color(c: Category) -> Color32 {
+    match c {
+        Category::Found => OK,
+        Category::Unfound => BAD,
+        Category::Unmatched => WARN,
+    }
+}
+
+fn verdict_color(v: Verdict) -> Color32 {
+    match v {
+        Verdict::Pass => OK,
+        Verdict::Warn => WARN,
+        Verdict::Fail => BAD,
+    }
+}
+
+/// Test report, or a FAIL report carrying the error so the page shows it.
+pub(crate) fn test_or_error(a: &debug::Analysis, addr: u32) -> debug::TestReport {
+    a.test_function(&format!("0x{addr:08X}")).unwrap_or_else(|e| debug::TestReport {
+        addr,
+        name: format!("0x{addr:08X}"),
+        verdict: Verdict::Fail,
+        lines: vec![("FAIL", format!("test couldn't run: {e}"))],
+        log: None,
+    })
+}
+
+impl App {
+    fn fx_test(&mut self, addr: u32) {
+        let Some(a) = &self.dbg.analysis else { return };
+        self.fx.report = Some(test_or_error(a, addr));
+    }
+
+    pub(crate) fn page_functions(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.heading("Functions");
+        ui.label(RichText::new("Every function of a game: found (has code and a name), unfound (known but no working code, or called by the running game without being recompiled) and unmatched (has code but no matching symbol name). Search, then test a function to check its generated code against the original machine code, or test it in the running game. Each test writes a log.").color(DIM));
+        ui.add_space(4.0);
+        self.dbg_pick_game(ui, "fx_game");
+        let Some(a) = &self.dbg.analysis else {
+            ui.label(RichText::new("Add a game on the Library page, then recompile it.").color(DIM));
+            return;
+        };
+        if self.fx.rows.is_none() {
+            self.fx.rows = Some(a.rows());
+        }
+        ui.horizontal(|ui| {
+            for (progress, name) in [(false, "Function list"), (true, "Progress")] {
+                if ui
+                    .selectable_label(self.fx.show_progress == progress, RichText::new(name).size(16.0).strong())
+                    .clicked()
+                {
+                    self.fx.show_progress = progress;
+                }
+            }
+        });
+        ui.separator();
+        if self.fx.show_progress {
+            self.fx_progress(ui, &ctx);
+            return;
+        }
+        let Some(a) = &self.dbg.analysis else { return };
+        let rows = self.fx.rows.as_ref().unwrap();
+
+        // Category tabs with counts.
+        ui.horizontal_wrapped(|ui| {
+            let all = rows.len();
+            if ui
+                .selectable_label(self.fx.tab.is_none(), RichText::new(format!("All {all}")).size(15.0))
+                .clicked()
+            {
+                self.fx.tab = None;
+            }
+            for c in Category::ALL {
+                let n = rows.iter().filter(|r| r.category == c).count();
+                let label = RichText::new(format!("{} {n}", match c {
+                    Category::Found => "Found",
+                    Category::Unfound => "Unfound",
+                    Category::Unmatched => "Unmatched",
+                }))
+                .size(15.0)
+                .color(category_color(c));
+                if ui.selectable_label(self.fx.tab == Some(c), label).clicked() {
+                    self.fx.tab = Some(c);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Search");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.fx.search)
+                    .hint_text("name, address or part of either")
+                    .desired_width(260.0),
+            );
+            if !self.fx.search.is_empty() && ui.small_button("Clear").clicked() {
+                self.fx.search.clear();
+            }
+            if let Some((name, _)) = &self.fx.unit_only {
+                let name = name.clone();
+                ui.label(RichText::new(format!("in {name}")).color(ACCENT));
+                if ui.small_button("Show all").clicked() {
+                    self.fx.unit_only = None;
+                }
+            }
+        });
+        let q = self.fx.search.trim().to_lowercase();
+        let q_hex = q.trim_start_matches("0x").to_string();
+        let list: Vec<&debug::Row> = rows
+            .iter()
+            .filter(|r| self.fx.tab.is_none_or(|c| r.category == c))
+            .filter(|r| self.fx.unit_only.as_ref().is_none_or(|u| u.1.contains(&r.addr)))
+            .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q) || (!q_hex.is_empty() && format!("{:08x}", r.addr).contains(&q_hex)))
+            .collect();
+        ui.label(RichText::new(format!("{} shown", list.len())).small().color(DIM));
+        ui.separator();
+
+        let mut select: Option<u32> = None;
+        let mut action: Option<&str> = None;
+        let have_exe = a.paths.game_exe.is_file();
+        let verdicts = self.fx.progress.as_ref().map(|p| &p.verdicts);
+        let pane_h = (ctx.content_rect().height() - 330.0).max(320.0);
+        let list_w = (ui.available_width() * 0.45).clamp(280.0, 620.0);
+        ui.horizontal_top(|ui| {
+            // List.
+            ui.allocate_ui_with_layout(egui::vec2(list_w, pane_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(list_w);
+            egui::ScrollArea::vertical()
+                .id_salt("fx_list")
+                .max_height(pane_h)
+                .auto_shrink([false, false])
+                .show_rows(ui, 20.0, list.len(), |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.spacing_mut().button_padding.y = 2.0;
+                    for r in &list[range] {
+                        let sel = self.fx.selected == Some(r.addr);
+                        let mark = match verdicts.and_then(|v| v.get(&r.addr)) {
+                            Some(Verdict::Pass) => "ok  ",
+                            Some(Verdict::Warn) => "warn",
+                            Some(Verdict::Fail) => "FAIL",
+                            None => "    ",
+                        };
+                        let text = RichText::new(format!("{:08X}  {:<9} {mark} {}", r.addr, r.category.label(), r.name))
+                            .monospace()
+                            .size(11.5)
+                            .color(category_color(r.category));
+                        if ui
+                            .add(egui::Button::selectable(sel, text).truncate())
+                            .on_hover_text(&r.why)
+                            .clicked()
+                        {
+                            select = Some(r.addr);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+
+            // Selected function and its test.
+            ui.vertical(|ui| {
+            let Some(addr) = self.fx.selected else {
+                ui.label(RichText::new("Pick a function to test it.").color(DIM));
+                return;
+            };
+            let row = rows.iter().find(|r| r.addr == addr);
+            let name = row.map(|r| r.name.clone()).unwrap_or_else(|| format!("0x{addr:08X}"));
+            ui.label(RichText::new(&name).size(17.0).strong());
+            if let Some(r) = row {
+                ui.label(
+                    RichText::new(format!("0x{:08X}  {}: {}", r.addr, r.category.label(), r.why))
+                        .color(category_color(r.category)),
+                );
+                if let Some(f) = r.func.map(|i| &a.funcs[i]) {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} bytes  {}  status {}  {} Rust lines",
+                            f.size,
+                            if f.section.is_empty() { "-" } else { &f.section },
+                            f.status.label(),
+                            f.rust_lines
+                        ))
+                        .small()
+                        .color(DIM),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new("Test function").strong().color(ACCENT))
+                    .on_hover_text("Checks the generated code against the original machine code: instructions decode, calls resolve to recompiled functions, branches stay in bounds, it's in the dispatcher, and what the last run saw. Instant.")
+                    .clicked()
+                {
+                    action = Some("test");
+                }
+                if ui
+                    .add_enabled(have_exe, egui::Button::new("Test in game"))
+                    .on_hover_text("Runs game.exe watching this function: logs every call with its arguments and caller, and any crash inside it. Then tests it.")
+                    .on_disabled_hover_text("Needs game.exe: Recompile with 'Build native executable'")
+                    .clicked()
+                {
+                    action = Some("ingame");
+                }
+                if row.is_some_and(|r| r.func.is_some()) && ui.button("Open in Debug").clicked() {
+                    action = Some("debug");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("In-game run:").small());
+                ui.add(egui::DragValue::new(&mut self.fx.seconds).range(5..=3600).suffix(" s"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.fx.autopress)
+                        .hint_text("auto-press 600:START,900:A")
+                        .desired_width(170.0),
+                );
+            });
+            ui.separator();
+            match &self.fx.report {
+                Some(rep) if rep.addr == addr => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(rep.verdict.label())
+                                .size(20.0)
+                                .strong()
+                                .color(verdict_color(rep.verdict)),
+                        );
+                        let fails = rep.lines.iter().filter(|l| l.0 == "FAIL").count();
+                        let warns = rep.lines.iter().filter(|l| l.0 == "WARN").count();
+                        ui.label(format!("{fails} failed, {warns} warnings"));
+                        if ui.small_button("Copy log").clicked() {
+                            ui.ctx().copy_text(rep.text());
+                        }
+                        if let Some(p) = &rep.log {
+                            if ui.small_button("Open log file").on_hover_text(p.display().to_string()).clicked() {
+                                open_path(p);
+                            }
+                        }
+                    });
+                    egui::ScrollArea::both()
+                        .id_salt("fx_log")
+                        .max_height(pane_h - 150.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (level, text) in &rep.lines {
+                                let color = match *level {
+                                    "PASS" => OK,
+                                    "WARN" => WARN,
+                                    "FAIL" => BAD,
+                                    _ => Color32::from_gray(200),
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("[{level:4}] {text}")).monospace().size(11.5).color(color),
+                                    )
+                                    .extend(),
+                                );
+                            }
+                        });
+                }
+                _ => {
+                    ui.label(RichText::new("No test yet. Press Test function.").color(DIM));
+                }
+            }
+            });
+        });
+
+        if let Some(s) = select {
+            if self.fx.selected != Some(s) {
+                self.fx.selected = Some(s);
+                self.fx.report = None;
+            }
+        }
+        match action {
+            Some("test") => {
+                if let Some(addr) = self.fx.selected {
+                    self.fx_test(addr);
+                }
+            }
+            Some("ingame") => {
+                if let (Some(addr), Some(a)) = (self.fx.selected, &self.dbg.analysis) {
+                    let paths = a.paths.clone();
+                    let o = debug::RunOptions {
+                        seconds: self.fx.seconds,
+                        autopress: self.fx.autopress.clone(),
+                        switches: vec![format!("GCRECOMP_WATCH={addr:08X}"), "GCRECOMP_PROFILE".into()],
+                        ..Default::default()
+                    };
+                    self.dbg.reload_after_job = true;
+                    self.fx.retest_after_job = true;
+                    self.start(&ctx, &format!("Test 0x{addr:08X} in game"), move |c| {
+                        debug::run(c, &paths, &o).map(|p| format!("Log saved: {}", p.display()))
+                    });
+                }
+            }
+            Some("debug") => {
+                if let Some(addr) = self.fx.selected {
+                    self.dbg.selected = Some(addr);
+                    self.page = Page::Debug;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A bar split into found (green), unmatched (amber) and unfound (red), with
+/// a thin strip under it for tested functions: pass / warn / fail.
+fn progress_bar(ui: &mut egui::Ui, u: &debug::UnitProgress, width: f32, height: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height + 5.0), egui::Sense::hover());
+    let p = ui.painter();
+    let top = egui::Rect::from_min_size(rect.min, egui::vec2(width, height));
+    p.rect_filled(top, 3.0, Color32::from_gray(45));
+    let total = u.total.max(1) as f32;
+    let mut x = top.min.x;
+    for (n, c) in [(u.found, OK), (u.unmatched, WARN), (u.unfound, BAD)] {
+        let w = width * n as f32 / total;
+        if w > 0.0 {
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, top.min.y), egui::vec2(w, height)), 0.0, c);
+        }
+        x += w;
+    }
+    let pct = 100.0 * u.found as f32 / total;
+    p.text(
+        top.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("{pct:.1}%  ({}/{})", u.found, u.total),
+        egui::FontId::proportional((height - 3.0).clamp(10.0, 14.0)),
+        Color32::BLACK,
+    );
+    let strip = egui::Rect::from_min_size(egui::pos2(rect.min.x, top.max.y + 2.0), egui::vec2(width, 3.0));
+    p.rect_filled(strip, 0.0, Color32::from_gray(45));
+    let mut x = strip.min.x;
+    for (n, c) in [(u.pass, OK), (u.warn, WARN), (u.fail, BAD)] {
+        let w = width * n as f32 / total;
+        if w > 0.0 {
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, strip.min.y), egui::vec2(w, 3.0)), 0.0, c);
+        }
+        x += w;
+    }
+    resp
+}
+
+fn when(t: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(t);
+    let d = now.saturating_sub(t);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        _ => format!("{} days ago", d / 86_400),
+    }
+}
+
+impl App {
+    fn fx_progress(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(paths) = self.dbg.analysis.as_ref().map(|a| a.paths.clone()) else { return };
+        let mut update = false;
+        ui.horizontal(|ui| {
+            let busy = self.job.running();
+            if ui
+                .add_enabled(!busy, egui::Button::new(RichText::new("Update progress").strong().color(ACCENT)))
+                .on_hover_text("Reads the game's files again, sorts every function into found / unmatched / unfound, tests every function, and saves the result (with a history) to debug\\progress.json")
+                .clicked()
+            {
+                update = true;
+            }
+            match &self.fx.progress {
+                Some(p) => ui.label(RichText::new(format!("last updated {}", when(p.time))).color(DIM)),
+                None => ui.label(RichText::new("Not updated yet: press Update progress.").color(DIM)),
+            };
+        });
+        if update {
+                let paths = paths.clone();
+                self.fx.reload_progress = true;
+                self.fx.rows = None;
+                self.start(ctx, "Update progress", move |c| {
+                    c.log("Reading the game's files");
+                    let an = debug::Analysis::load(paths, &crate::ops::runtime_hooks());
+                    c.log(format!("Testing {} functions", an.funcs.len()));
+                    let p = an.update_progress()?;
+                    let o = &p.overall;
+                    c.log(format!(
+                        "found {}/{} ({:.1}%), unmatched {}, unfound {}; tests: {} pass, {} warn, {} fail",
+                        o.found,
+                        o.total,
+                        100.0 * o.found as f32 / o.total.max(1) as f32,
+                        o.unmatched,
+                        o.unfound,
+                        o.pass,
+                        o.warn,
+                        o.fail
+                    ));
+                    Ok(format!("Progress saved: {}", an.paths.logs_dir.join("progress.json").display()))
+                });
+        }
+        let Some(a) = &self.dbg.analysis else { return };
+        let Some(p) = &self.fx.progress else { return };
+
+        // Whole game.
+        ui.add_space(6.0);
+        let o = &p.overall;
+        ui.label(RichText::new(format!("{}  {}", a.paths.id, a.paths.title)).size(16.0).strong());
+        let full = ui.available_width().min(900.0);
+        progress_bar(ui, o, full, 22.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("found {}", o.found)).color(OK));
+            ui.label(RichText::new(format!("unmatched {}", o.unmatched)).color(WARN));
+            ui.label(RichText::new(format!("unfound {}", o.unfound)).color(BAD));
+            ui.label(RichText::new("|").color(DIM));
+            ui.label(RichText::new(format!(
+                "tested {}: {} pass, {} warn, {} fail",
+                o.tested(),
+                o.pass,
+                o.warn,
+                o.fail
+            )));
+        });
+        // Change since the update before.
+        if p.history.len() >= 2 {
+            let (t0, prev) = &p.history[p.history.len() - 2];
+            let d = |a: usize, b: usize| {
+                let x = a as i64 - b as i64;
+                if x > 0 { format!("+{x}") } else { x.to_string() }
+            };
+            ui.label(
+                RichText::new(format!(
+                    "Since the update {}: found {}, unmatched {}, unfound {}, passing tests {}, failing tests {}",
+                    when(*t0),
+                    d(o.found, prev.found),
+                    d(o.unmatched, prev.unmatched),
+                    d(o.unfound, prev.unfound),
+                    d(o.pass, prev.pass),
+                    d(o.fail, prev.fail)
+                ))
+                .color(DIM),
+            );
+            // Found % over the updates.
+            let pts: Vec<f32> = p.history.iter().map(|(_, u)| u.found as f32 / u.total.max(1) as f32).collect();
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(full.min(420.0), 40.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 3.0, Color32::from_gray(30));
+            let n = pts.len().max(2) - 1;
+            let line: Vec<egui::Pos2> = pts
+                .iter()
+                .enumerate()
+                .map(|(i, v)| egui::pos2(rect.min.x + rect.width() * i as f32 / n as f32, rect.max.y - 3.0 - (rect.height() - 6.0) * v))
+                .collect();
+            painter.add(egui::Shape::line(line, egui::Stroke::new(2.0_f32, OK)));
+            painter.text(rect.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("found %, last {} updates", pts.len()), egui::FontId::proportional(10.0), DIM);
+        }
+
+        // Each piece.
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} pieces ({})",
+                    p.units.len(),
+                    if p.from_splits { "source files from splits.txt" } else { "libraries by function name; decompile for real source files" }
+                ))
+                .strong(),
+            );
+            ui.add(egui::TextEdit::singleline(&mut self.fx.unit_filter).hint_text("filter pieces").desired_width(180.0));
+            ui.checkbox(&mut self.fx.unfinished_only, "Not complete only");
+        });
+        let q = self.fx.unit_filter.trim().to_lowercase();
+        let units: Vec<&debug::UnitProgress> = p
+            .units
+            .iter()
+            .filter(|u| q.is_empty() || u.name.to_lowercase().contains(&q))
+            .filter(|u| !self.fx.unfinished_only || u.found < u.total || u.pass < u.total)
+            .collect();
+        let mut open: Option<String> = None;
+        let name_w = 300.0;
+        let bar_w = (ui.available_width() - name_w - 140.0).clamp(160.0, 520.0);
+        egui::ScrollArea::vertical()
+            .id_salt("fx_units")
+            .max_height((ctx.content_rect().height() - 420.0).max(240.0))
+            .auto_shrink([false, true])
+            .show_rows(ui, 24.0, units.len(), |ui, range| {
+                for u in &units[range] {
+                    ui.horizontal(|ui| {
+                        let r = ui
+                            .add_sized([name_w, 18.0], egui::Button::new(RichText::new(&u.name).monospace().size(11.5)).frame(false).truncate())
+                            .on_hover_text(format!("{}\nShow its functions in the list", u.name));
+                        if r.clicked() {
+                            open = Some(u.name.clone());
+                        }
+                        progress_bar(ui, u, bar_w, 15.0).on_hover_text(format!(
+                            "found {} / unmatched {} / unfound {} of {}\ntests: {} pass, {} warn, {} fail",
+                            u.found, u.unmatched, u.unfound, u.total, u.pass, u.warn, u.fail
+                        ));
+                        let status = if u.found == u.total && u.fail == 0 {
+                            RichText::new("complete").color(OK)
+                        } else if u.fail > 0 {
+                            RichText::new(format!("{} failing", u.fail)).color(BAD)
+                        } else {
+                            RichText::new(format!("{} left", u.total - u.found)).color(WARN)
+                        };
+                        ui.label(status.small());
+                    });
+                }
+            });
+        if let Some(name) = open {
+            // Show that piece's functions in the list.
+            if let Some(a) = &self.dbg.analysis {
+                if let Some(addrs) = a.unit_functions(&name) {
+                    self.fx.search.clear();
+                    self.fx.tab = None;
+                    self.fx.show_progress = false;
+                    self.fx.unit_only = Some((name, addrs));
+                }
+            }
+        }
+    }
+}
+

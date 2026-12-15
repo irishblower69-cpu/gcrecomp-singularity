@@ -51,7 +51,11 @@ pub fn ensure(ctx: &Ctx, root: &Path, custom: &str) -> Result<PathBuf, String> {
         };
     }
     let dir = root.join("source");
-    let stamp = format!("{}", SOURCE_ZIP.len());
+    // Content hash, so any change to the embedded source re-unpacks it.
+    let stamp = {
+        use sha1::{Digest, Sha1};
+        format!("{:x}", Sha1::digest(SOURCE_ZIP))
+    };
     if fs::read_to_string(dir.join(".studio-stamp"))
         .ok()
         .as_deref()

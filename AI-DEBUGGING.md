@@ -21,12 +21,46 @@ the problems it hit, each tied to the function involved.
 | Command | Returns |
 |---|---|
 | `summary` | paths (and which exist), function counts by status, issue counts by kind, last run |
-| `functions [text] [status=S] [limit=N]` | functions matching a name/address fragment; `S` = `recompiled`, `hle`, `stub`, `missing`, `not-built` |
+| `functions [text] [category=C] [status=S] [limit=N]` | functions matching a name/address fragment, with counts per category. `C` = `found`, `unfound`, `unmatched`; `S` = `recompiled`, `hle`, `stub`, `missing`, `not-built` |
+| `progress [update] [short]` | progress of each piece of the game: the source files from splits.txt, or libraries guessed from function names. Gives found/unmatched/unfound counts and test PASS/WARN/FAIL counts. `update` recounts everything and tests every function (a few seconds), then saves `debug\progress.json` with a history of earlier updates |
+| `test <0xADDR\|name> [ingame] [seconds=30] [autopress=...]` | tests one function and returns PASS/WARN/FAIL with a line per check (see below); the log is saved under `debug\tests\` |
 | `function <0xADDR\|name>` | one function: status, size, section, callers, callees, issues, **Rust**, **assembly**, **Ghidra C**, **machine code**. An address inside a function finds that function |
 | `issues [kind\|error\|warning\|info]` | static and last-run issues, most severe first, each with `hint` (what to try) |
 | `run [seconds=30] [SWITCH ...] [NAME=VALUE ...] [autopress=...] [screenshots] [log=debug]` | starts `game.exe`, saves the log to `<ID>-recompiled\debug\run-<time>.log`, returns that run's issues, call trace and hot functions |
 | `log` | the last run again (no new run) |
 | `switches` | the debug switches `run` accepts |
+
+### Found, unfound, unmatched
+
+- `found`: the function has code (recompiled or replaced by the runtime) and a real name.
+- `unfound`: the function is known but has no working code. Either it isn't in the
+  generated code, it's a failed stub, or the running game called it (the last run
+  logged it) without it being recompiled. Addresses the game called that aren't
+  known functions at all show up as `unknown_XXXXXXXX`.
+- `unmatched`: the function has code but no matching symbol, only a generated name
+  such as `fn_80010850`.
+
+### Testing one function
+
+`test` checks the generated code against the original machine code:
+- Every instruction decodes.
+- Every direct call (`bl`) goes to a function that has code, and the Rust makes that call.
+- The function ends with a return or branch, so its bounds look right.
+- Branches that leave the function are flagged.
+- It's reachable through the dispatcher.
+- Anything the last run reported in it is included.
+
+With `ingame`, the game first runs with `GCRECOMP_WATCH=<address>`, which logs every
+call into the function with its arguments (r3-r8, f1) and caller. The test then
+reports how often it ran, from where, and whether anything failed inside it. Games
+built before watching existed say so in the test; rebuild them to fix that.
+
+### Progress
+
+`progress update` tests every function. Its result has one entry per piece, so
+you can see which source files are complete and which still have
+unmatched/unfound functions or failing tests. Run it after each fix and compare
+`overall` with the last entry of `history` to confirm the fix helped.
 
 ### Function status
 
@@ -55,7 +89,8 @@ the problems it hit, each tied to the function involved.
 
 `GCRECOMP_TRACE` (call trace), `GCRECOMP_PROFILE` (hot functions every 2 s),
 `GCRECOMP_NO_HLE`, `GCRECOMP_NO_THREADS`, `GCRECOMP_FAST_DVD`,
-`GCRECOMP_NO_EFB_COPY`, `GCRECOMP_NODEPTH` and `GCRECOMP_NO_CARD`. Any
+`GCRECOMP_NO_EFB_COPY`, `GCRECOMP_NODEPTH` and `GCRECOMP_NO_CARD`. `GCRECOMP_WATCH=<hex address>`
+logs every entry into one function (`GCRECOMP_WATCH_N` sets how many; default 100). Any
 `NAME=VALUE` is also passed to the game.
 
 `autopress=600:START,900:A` holds a button for 10 controller polls at each poll
@@ -70,6 +105,8 @@ $s = ".\dist\GCRecompStudio.exe"
 & $s --cli debug GUNE5D run seconds=60 GCRECOMP_TRACE GCRECOMP_PROFILE autopress=600:START screenshots
 & $s --cli debug GUNE5D issues error
 & $s --cli debug GUNE5D function 0x8001A2B4
+& $s --cli debug GUNE5D functions category=unfound
+& $s --cli debug GUNE5D test 0x8001A2B4 ingame seconds=60
 ```
 
 1. Run `summary`. If there's a `not-recompiled-yet` or `no-game-exe` issue, build first:

@@ -259,6 +259,14 @@ pub struct RunReport {
     pub hot: Vec<(u32, u32)>,
     pub exit: Option<String>,
     pub screenshots: Vec<PathBuf>,
+    /// Addresses the game called that have no recompiled function:
+    /// (target, caller, times seen).
+    pub missing_targets: Vec<(u32, u32, u32)>,
+    /// GCRECOMP_WATCH entries: (function, hit number, caller, registers).
+    pub watch: Vec<(u32, u32, u32, String)>,
+    /// Function GCRECOMP_WATCH asked for, and whether game.exe armed it.
+    pub watch_requested: Option<u32>,
+    pub watch_armed: bool,
 }
 
 fn hex(a: u32) -> String {
@@ -683,6 +691,16 @@ impl Analysis {
         let mut trace = std::collections::VecDeque::new();
         for raw in text.lines() {
             let line = crate::jobs::strip_ansi(raw);
+            if let Some(h) = line.strip_prefix("[run]") {
+                if let Some(p) = h.find("GCRECOMP_WATCH=") {
+                    rep.watch_requested = u32::from_str_radix(h[p + 15..].split_whitespace().next().unwrap_or(""), 16).ok();
+                }
+                continue;
+            }
+            if line.contains("WATCH armed") {
+                rep.watch_armed = true;
+                continue;
+            }
             if let Some(e) = line.strip_prefix("[exit]") {
                 rep.exit = Some(e.trim().to_string());
                 continue;
@@ -705,6 +723,15 @@ impl Analysis {
                 }
                 continue;
             }
+            if let Some(p) = msg.find("WATCH 0x") {
+                if let Some((f, end)) = hex_after(&msg, p) {
+                    let n = msg[end..].trim_start().strip_prefix('#').and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let from = msg.find(" from ").and_then(|q| hex_after(&msg, q)).map(|x| x.0).unwrap_or(0);
+                    let regs = msg.find(" r3=").map(|q| msg[q + 1..].to_string()).unwrap_or_default();
+                    rep.watch.push((f, n, from, regs));
+                }
+                continue;
+            }
             if msg.starts_with("[profile]") {
                 rep.hot = msg
                     .split("top ")
@@ -721,6 +748,12 @@ impl Analysis {
             if let Some(p) = msg.find("missing function 0x") {
                 let a = hex_after(&msg, p).map(|x| x.0);
                 let from = a.and_then(|_| hex_after(&msg, p + 27)).map(|x| x.0);
+                if let Some(t) = a {
+                    match rep.missing_targets.iter_mut().find(|m| m.0 == t && m.1 == from.unwrap_or(0)) {
+                        Some(m) => m.2 += 1,
+                        None => rep.missing_targets.push((t, from.unwrap_or(0), 1)),
+                    }
+                }
                 let m = match from {
                     Some(f) => format!("call to {} from {}", hex(a.unwrap_or(0)), self.label(f)),
                     None => msg.clone(),
@@ -915,6 +948,7 @@ pub fn run(ctx: &Ctx, paths: &Paths, o: &RunOptions) -> Result<PathBuf, String> 
     }
     let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", paths.game_exe.display()))?;
     let file = Arc::new(Mutex::new(fs::File::create(&log_path).map_err(|e| e.to_string())?));
+    let _ = writeln!(file.lock().unwrap(), "[run] {} {}", paths.game_exe.display(), shown.join(" "));
     let shown_lines = Arc::new(Mutex::new(0usize));
     let mut readers = Vec::new();
     let pipes: Vec<Box<dyn std::io::Read + Send>> = vec![
@@ -1010,10 +1044,16 @@ pub fn cli(root: &Path, rec_out: &Path, dec_out: &Path, args: &[String]) -> i32 
         "summary" => out(a.summary_json()),
         "functions" => {
             let mut status = None;
+            let mut category = None;
             let mut filter = String::new();
             let mut limit = 500usize;
             for r in rest {
-                if let Some(s) = r.strip_prefix("status=") {
+                if let Some(c) = r.strip_prefix("category=") {
+                    category = Category::parse(c);
+                    if category.is_none() {
+                        return fail(format!("category must be found, unfound or unmatched, not {c}"));
+                    }
+                } else if let Some(s) = r.strip_prefix("status=") {
                     status = Status::parse(s);
                 } else if let Some(n) = r.strip_prefix("limit=") {
                     limit = n.parse().unwrap_or(limit);
@@ -1021,16 +1061,30 @@ pub fn cli(root: &Path, rec_out: &Path, dec_out: &Path, args: &[String]) -> i32 
                     filter = r.to_lowercase();
                 }
             }
-            let list: Vec<&Func> = a
-                .funcs
+            let rows = a.rows();
+            let mut counts = serde_json::Map::new();
+            for c in Category::ALL {
+                counts.insert(c.label().into(), json!(rows.iter().filter(|r| r.category == c).count()));
+            }
+            let list: Vec<&Row> = rows
                 .iter()
-                .filter(|f| status.is_none_or(|s| f.status == s))
-                .filter(|f| filter.is_empty() || f.name.to_lowercase().contains(&filter) || hex(f.addr).to_lowercase().contains(&filter))
+                .filter(|r| category.is_none_or(|c| r.category == c))
+                .filter(|r| status.is_none_or(|s| r.func.is_some_and(|i| a.funcs[i].status == s)))
+                .filter(|r| filter.is_empty() || r.name.to_lowercase().contains(&filter) || hex(r.addr).to_lowercase().contains(&filter))
                 .collect();
             out(json!({
+                "by_category": counts,
                 "total": list.len(),
                 "shown": list.len().min(limit),
-                "functions": list.iter().take(limit).map(|f| f.json_short()).collect::<Vec<_>>(),
+                "functions": list.iter().take(limit).map(|r| {
+                    let mut v = match r.func {
+                        Some(i) => a.funcs[i].json_short(),
+                        None => json!({ "addr": hex(r.addr), "name": r.name }),
+                    };
+                    v["category"] = json!(r.category.label());
+                    v["why"] = json!(r.why);
+                    v
+                }).collect::<Vec<_>>(),
             }));
         }
         "function" => {
@@ -1048,6 +1102,54 @@ pub fn cli(root: &Path, rec_out: &Path, dec_out: &Path, args: &[String]) -> i32 
                 .filter(|i| only.is_none_or(|k| i.kind == k || i.severity.label() == k))
                 .map(|i| a.issue_json(i))
                 .collect::<Vec<_>>()));
+        }
+        "progress" => {
+            let p = if rest.contains(&"update") {
+                match a.update_progress() {
+                    Ok(p) => p,
+                    Err(e) => return fail(e),
+                }
+            } else {
+                match a.load_progress() {
+                    Some(p) => p,
+                    None => return fail("no progress saved yet: run 'progress update'".into()),
+                }
+            };
+            out(p.to_json(!rest.contains(&"short")));
+        }
+        "test" => {
+            let key = rest.first().copied().unwrap_or("");
+            if key.is_empty() {
+                return fail("usage: test <0xADDR|name> [ingame] [seconds=30] [autopress=...]".into());
+            }
+            if rest.contains(&"ingame") {
+                let addr = match a.find(key).map(|f| f.addr).or_else(|| parse_addr(key)) {
+                    Some(x) => x,
+                    None => return fail(format!("no function {key:?}")),
+                };
+                let mut o = RunOptions { seconds: 30, ..Default::default() };
+                for r in &rest[1..] {
+                    if let Some(v) = r.strip_prefix("seconds=") {
+                        o.seconds = v.parse().unwrap_or(30);
+                    } else if let Some(v) = r.strip_prefix("autopress=") {
+                        o.autopress = v.to_string();
+                    } else if r.contains('=') {
+                        o.switches.push(r.to_string());
+                    }
+                }
+                o.switches.push(format!("GCRECOMP_WATCH={addr:08X}"));
+                o.switches.push("GCRECOMP_PROFILE".into());
+                let ctx = Ctx::default();
+                ctx.echo_stderr();
+                match run(&ctx, &paths, &o) {
+                    Ok(log) => a.run = Some(a.parse_log(&log)),
+                    Err(e) => return fail(e),
+                }
+            }
+            match a.test_function(key) {
+                Ok(r) => out(r.to_json()),
+                Err(e) => return fail(e),
+            }
         }
         "log" => match &a.run {
             Some(r) => out(a.run_json(r)),
@@ -1093,7 +1195,9 @@ fn help_json(games: &[Game]) -> Value {
         "games": games.iter().map(|g| json!({ "id": g.id, "title": g.title })).collect::<Vec<_>>(),
         "commands": {
             "summary": "paths, function counts by status, issue counts, last run",
-            "functions [text] [status=recompiled|hle|stub|missing|not-built] [limit=N]": "list functions",
+            "functions [text] [category=found|unfound|unmatched] [status=recompiled|hle|stub|missing|not-built] [limit=N]": "list functions; unfound includes addresses the last run called that aren't recompiled",
+            "progress [update] [short]": "progress of every piece of the game (splits.txt units, or libraries by name): found/unmatched/unfound and test PASS/WARN/FAIL counts; 'update' recounts and tests every function, saving progress.json with a history",
+            "test <0xADDR|name> [ingame] [seconds=30] [autopress=...]": "check one function: machine code decodes, calls resolve, bounds, dispatcher, last-run problems; 'ingame' first runs the game watching it (entries, arguments, callers). Log saved under debug\\tests",
             "function <0xADDR|name>": "one function: status, callers, callees, issues, Rust, assembly, Ghidra C, machine code",
             "issues [kind|error|warning|info]": "all issues (static + last run), most severe first, each with a hint",
             "log": "issues, call trace and hot functions of the last run",
@@ -1101,4 +1205,640 @@ fn help_json(games: &[Game]) -> Value {
             "switches": "debug switches for run",
         },
     })
+}
+
+// ------------------------------------------------- found / unfound / test --
+
+/// How a function stands against the game's symbols and the generated code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Category {
+    /// Has code (recompiled or replaced by the runtime) and a real name.
+    Found,
+    /// Known to exist but has no working code: not emitted, failed (stub), or
+    /// called by the running game without being recompiled.
+    Unfound,
+    /// Has code but no matching symbol: only a generated name (fn_8000...).
+    Unmatched,
+}
+
+impl Category {
+    pub const ALL: [Category; 3] = [Category::Found, Category::Unfound, Category::Unmatched];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Found => "found",
+            Category::Unfound => "unfound",
+            Category::Unmatched => "unmatched",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Category> {
+        Category::ALL.into_iter().find(|c| c.label() == s)
+    }
+}
+
+/// A name the recompiler or decomp-toolkit made up from the address.
+pub fn generic_name(name: &str) -> bool {
+    let n = name.trim_start_matches('_');
+    ["fn_", "func_", "sub_", "lbl_", "FUN_", "zz_"].iter().any(|p| {
+        n.strip_prefix(p)
+            .is_some_and(|r| r.len() >= 8 && r[..8].chars().all(|c| c.is_ascii_hexdigit()))
+    })
+}
+
+/// One row of the Functions page: a function, or an address the game called
+/// that isn't a known function at all.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub addr: u32,
+    pub name: String,
+    pub category: Category,
+    /// Why it's in this category.
+    pub why: String,
+    /// Index into Analysis::funcs, None for an unknown called address.
+    pub func: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Verdict {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl Verdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            Verdict::Pass => "PASS",
+            Verdict::Warn => "WARN",
+            Verdict::Fail => "FAIL",
+        }
+    }
+}
+
+/// Result of testing one function.
+#[derive(Clone, Debug)]
+pub struct TestReport {
+    pub addr: u32,
+    pub name: String,
+    pub verdict: Verdict,
+    /// (level, text); level is PASS/WARN/FAIL/INFO.
+    pub lines: Vec<(&'static str, String)>,
+    pub log: Option<PathBuf>,
+}
+
+impl TestReport {
+    pub fn text(&self) -> String {
+        let mut s = format!("Test of {} (0x{:08X}): {}\n", self.name, self.addr, self.verdict.label());
+        for (l, t) in &self.lines {
+            s += &format!("[{l:4}] {t}\n");
+        }
+        s
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "addr": hex(self.addr),
+            "name": self.name,
+            "verdict": self.verdict.label(),
+            "log": self.log.as_ref().map(|p| p.display().to_string()),
+            "lines": self.lines.iter().map(|(l, t)| json!({ "level": l, "text": t })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn sext(v: u32, bits: u32) -> i32 {
+    ((v << (32 - bits)) as i32) >> (32 - bits)
+}
+
+impl Analysis {
+    pub fn category(&self, f: &Func) -> (Category, String) {
+        match f.status {
+            Status::Missing => (Category::Unfound, format!("in symbols.txt ({}) but no generated code", f.section)),
+            Status::Stub => (Category::Unfound, "recompiler failed: empty stub".into()),
+            Status::NotBuilt => (Category::Unfound, "game not recompiled yet".into()),
+            Status::Recompiled | Status::Hle if !self.has_symbols || generic_name(&f.name) => {
+                (Category::Unmatched, "code found but no matching symbol name".into())
+            }
+            Status::Hle => (Category::Found, "replaced by the runtime".into()),
+            Status::Recompiled => (Category::Found, "recompiled".into()),
+        }
+    }
+
+    /// Every function plus every unknown address the last run called.
+    pub fn rows(&self) -> Vec<Row> {
+        let mut v: Vec<Row> = self
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let (category, why) = self.category(f);
+                Row { addr: f.addr, name: f.name.clone(), category, why, func: Some(i) }
+            })
+            .collect();
+        if let Some(r) = &self.run {
+            for (t, from, n) in &r.missing_targets {
+                if let Some(row) = v.iter_mut().find(|row| row.addr == *t) {
+                    row.category = Category::Unfound;
+                    row.why = format!("called by the game {n}x (from {}) but not recompiled", self.label(*from));
+                } else if !v.iter().any(|row| row.addr == *t && row.func.is_none()) {
+                    v.push(Row {
+                        addr: *t,
+                        name: if *t == 0 { "(null function pointer)".into() } else { format!("unknown_{t:08X}") },
+                        category: Category::Unfound,
+                        why: format!("called by the game {n}x from {} but not a known function", self.label(*from)),
+                        func: None,
+                    });
+                }
+            }
+        }
+        v.sort_by_key(|r| r.addr);
+        v
+    }
+
+    /// Checks one function's generated code against its original machine code
+    /// and against what test runs saw. Writes the report to
+    /// <ID>-recompiled\debug\tests\<ADDR>_<name>.log.
+    pub fn test_function(&self, key: &str) -> Result<TestReport, String> {
+        self.test_inner(key, true)
+    }
+
+    /// Same checks without writing a log file (Update progress tests every function).
+    pub fn test_quiet(&self, key: &str) -> Result<TestReport, String> {
+        self.test_inner(key, false)
+    }
+
+    fn test_inner(&self, key: &str, write: bool) -> Result<TestReport, String> {
+        let row_unknown = parse_addr(key).filter(|a| self.func(*a).is_none() && self.func_at(*a).is_none());
+        let mut lines: Vec<(&'static str, String)> = Vec::new();
+        let mut push = |l: &'static str, t: String| lines.push((l, t));
+        if let Some(a) = row_unknown {
+            // An address the game called that isn't a function we know.
+            push("FAIL", format!("0x{a:08X} is not a known function (not in symbols.txt, not in the generated code)"));
+            if let Some(r) = &self.run {
+                for (t, from, n) in r.missing_targets.iter().filter(|m| m.0 == a) {
+                    push("INFO", format!("called {n}x from {} in the last run", self.label(*from)));
+                    let _ = t;
+                }
+            }
+            push("INFO", "If it's real code: add it to symbols.txt (name = .text:0xADDR; // type:function size:0x..) and recompile. 0x00000000 is a null function pointer: look at the caller.".into());
+            return Ok(self.finish_test(a, &format!("unknown_{a:08X}"), lines, write));
+        }
+        let f = self.find(key).ok_or_else(|| format!("no function {key:?}"))?;
+        let (cat, why) = self.category(f);
+        push("INFO", format!("{} at 0x{:08X}, {} bytes, section {}, status {}, {} ({why})", f.name, f.addr, f.size, if f.section.is_empty() { "-" } else { &f.section }, f.status.label(), cat.label()));
+
+        // 1. Generated code exists.
+        match f.status {
+            Status::Recompiled => push("PASS", format!("generated Rust: {} lines", f.rust_lines)),
+            Status::Hle => push("PASS", format!("replaced by the runtime when the game runs (its recompiled code, {} lines, is the fallback)", f.rust_lines)),
+            Status::Stub => push("FAIL", "the recompiler emitted an empty stub: the function does nothing".into()),
+            Status::Missing => push("FAIL", "no generated code: the recompiler never emitted this function".into()),
+            Status::NotBuilt => push("FAIL", "the game hasn't been recompiled yet".into()),
+        }
+        if f.span.is_some() {
+            if self.lib.contains(&format!("0x{:08X}u32 => ", f.addr)) {
+                push("PASS", "reachable through the dispatcher (indirect calls work)".into());
+            } else {
+                push("WARN", "not in the dispatcher: calls through a function pointer will be reported as missing".into());
+            }
+        }
+
+        // 2. The original machine code.
+        let image = self.image()?;
+        let (base, img) = (image.0, &image.1);
+        let start = f.addr.checked_sub(base).map(|v| v as usize).filter(|v| *v < img.len());
+        let Some(start) = start else {
+            push("FAIL", format!("0x{:08X} is outside main.dol", f.addr));
+            return Ok(self.finish_test(f.addr, &f.name, lines, write));
+        };
+        let size = f.size.clamp(4, 0x10000) as usize;
+        let end_addr = f.addr + size as u32;
+        let words: Vec<u32> = img[start..(start + size).min(img.len())]
+            .chunks_exact(4)
+            .map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
+            .collect();
+        let mut bad = Vec::new();
+        let mut calls: Vec<(u32, u32)> = Vec::new();
+        let mut jumps_out: Vec<(u32, u32)> = Vec::new();
+        let mut listing = String::new();
+        for (i, &w) in words.iter().enumerate() {
+            let a = f.addr + i as u32 * 4;
+            let decoded = gcrecomp_core::recompiler::decoder::Instruction::decode(w, a);
+            listing += &format!(
+                "  {a:08X}: {w:08X}  {}\n",
+                match &decoded {
+                    Ok(d) => format!("{:?}", d.instruction.instruction_type),
+                    Err(_) => "??".into(),
+                }
+            );
+            if decoded.is_err() {
+                bad.push((a, w));
+            }
+            let op = w >> 26;
+            let (aa, lk) = (w & 2 != 0, w & 1 != 0);
+            let target = match op {
+                18 => Some(if aa { sext(w & 0x03FF_FFFC, 26) as u32 } else { a.wrapping_add(sext(w & 0x03FF_FFFC, 26) as u32) }),
+                16 => Some(if aa { sext(w & 0xFFFC, 16) as u32 } else { a.wrapping_add(sext(w & 0xFFFC, 16) as u32) }),
+                _ => None,
+            };
+            if let Some(t) = target {
+                if lk {
+                    calls.push((a, t));
+                } else if t < f.addr || t >= end_addr {
+                    jumps_out.push((a, t));
+                }
+            }
+        }
+        if bad.is_empty() {
+            push("PASS", format!("all {} instructions decode", words.len()));
+        } else {
+            for (a, w) in bad.iter().take(20) {
+                push("FAIL", format!("0x{a:08X}: word 0x{w:08X} doesn't decode (unsupported instruction, or data inside the function)"));
+            }
+            if bad.len() > 20 {
+                push("FAIL", format!("... {} undecodable words in all", bad.len()));
+            }
+        }
+        if f.illegal > 0 {
+            push("WARN", format!("the Rust marks {} word(s) as illegal instructions", f.illegal));
+        }
+        // 3. Bounds: the last instruction should leave the function.
+        if let Some(&last) = words.last() {
+            let ends = last == 0x4E80_0020 // blr
+                || last == 0x4E80_0420 // bctr
+                || last == 0x4C00_0064 // rfi
+                || (last >> 26 == 18 && (last & 1 == 0 || last & 2 != 0)) // b, or bla into low memory
+                || last >> 26 == 3 || last == 0x7FE0_0008; // trap
+            let chained = ["__save", "__restore", "_save", "_rest"].iter().any(|p| f.name.starts_with(p));
+            if ends {
+                push("PASS", "ends with a return/branch (bounds look right)".into());
+            } else if chained {
+                push("INFO", "register save/restore helper: these fall through into each other on purpose".into());
+            } else {
+                push("WARN", format!("last instruction 0x{last:08X} doesn't return or branch: the size ({} bytes) may be too small, or the function falls through into the next one", f.size));
+            }
+        }
+        // 4. Direct calls (bl) resolve to code, and the Rust makes them.
+        let mut call_fail = 0;
+        let mut call_seen = HashSet::new();
+        for (at, t) in &calls {
+            if !call_seen.insert(*t) {
+                continue;
+            }
+            if *t < 0x8000_0000 {
+                push("INFO", format!("0x{at:08X}: absolute call to low memory 0x{t:08X} (exception vector / debugger handler, not game code)"));
+                continue;
+            }
+            match self.func(*t) {
+                Some(g) if matches!(g.status, Status::Recompiled | Status::Hle) => {
+                    let in_rust = f.callees.contains(t) || self.rust_of(f).is_some_and(|r| r.contains(&format!("0x{t:08X}u32")));
+                    if !in_rust && f.span.is_some() {
+                        push("WARN", format!("0x{at:08X}: bl {} has no matching call in the Rust", self.label(*t)));
+                    }
+                }
+                Some(g) => {
+                    call_fail += 1;
+                    push("FAIL", format!("0x{at:08X}: calls {} which has no working code ({})", self.label(*t), g.status.label()));
+                }
+                None => {
+                    call_fail += 1;
+                    push("FAIL", format!("0x{at:08X}: calls 0x{t:08X}, which isn't a known function (add it to symbols.txt)"));
+                }
+            }
+        }
+        if !calls.is_empty() && call_fail == 0 {
+            push("PASS", format!("all {} direct call target(s) have code", call_seen.len()));
+        }
+        // 5. Branches that leave the function.
+        for (at, t) in &jumps_out {
+            match self.func(*t) {
+                Some(g) => push("INFO", format!("0x{at:08X}: tail call to {}", g.name)),
+                None => push("WARN", format!("0x{at:08X}: branches to 0x{t:08X} outside the function ({}); the function bounds may be wrong", self.label(*t))),
+            }
+        }
+        // 6. What the running game saw.
+        match &self.run {
+            Some(r) => {
+                let issues = self.issues_for(f);
+                let run_issues: Vec<_> = issues.iter().filter(|i| i.source == "run").collect();
+                if run_issues.is_empty() {
+                    push("PASS", format!("no problems in the last run ({})", r.log.file_name().unwrap_or_default().to_string_lossy()));
+                }
+                for i in run_issues {
+                    push(if i.severity == Severity::Error { "FAIL" } else { "WARN" }, format!("last run: {} x{}: {}", i.kind, i.count, i.message));
+                }
+                if let Some(h) = r.hot.iter().find(|h| h.0 == f.addr) {
+                    push("INFO", format!("last run: one of the hottest functions ({} calls in 2 s)", h.1));
+                }
+                let hits: Vec<_> = r.watch.iter().filter(|w| w.0 == f.addr).collect();
+                if !hits.is_empty() {
+                    let total = hits.iter().map(|h| h.1).max().unwrap_or(0);
+                    let mut callers: Vec<u32> = hits.iter().map(|h| h.2).collect();
+                    callers.sort();
+                    callers.dedup();
+                    push("PASS", format!("in-game test: entered {total} time(s) without a crash in it"));
+                    push("INFO", format!("called from: {}", callers.iter().take(8).map(|c| self.label(*c)).collect::<Vec<_>>().join(", ")));
+                    for h in hits.iter().take(10) {
+                        push("INFO", format!("  #{} from {}: {}", h.1, self.label(h.2), h.3));
+                    }
+                } else if r.watch_requested == Some(f.addr) && !r.watch_armed {
+                    push("WARN", "in-game test: this game.exe was built before function watching existed, so it couldn't watch the function. Rebuild the game (Recompile with 'Build native executable') and test again".into());
+                } else if r.watch_requested != Some(f.addr) {
+                    push("INFO", "not watched in the last run: use 'Test in game' to see it called".into());
+                } else {
+                    push("WARN", "in-game test: the game never called it during the run (run longer, or use auto-press to reach the code)".into());
+                }
+            }
+            None => push("INFO", "no test runs yet: use 'Test in game' (needs game.exe)".into()),
+        }
+        lines.push(("INFO", format!("machine code ({} words):\n{}", words.len(), listing.trim_end())));
+        Ok(self.finish_test(f.addr, &f.name.clone(), lines, write))
+    }
+
+    fn finish_test(&self, addr: u32, name: &str, lines: Vec<(&'static str, String)>, write: bool) -> TestReport {
+        let verdict = if lines.iter().any(|l| l.0 == "FAIL") {
+            Verdict::Fail
+        } else if lines.iter().any(|l| l.0 == "WARN") {
+            Verdict::Warn
+        } else {
+            Verdict::Pass
+        };
+        let mut r = TestReport { addr, name: name.to_string(), verdict, lines, log: None };
+        if !write {
+            return r;
+        }
+        let dir = self.paths.logs_dir.join("tests");
+        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect();
+        let path = dir.join(format!("{addr:08X}_{safe}.log"));
+        if fs::create_dir_all(&dir).is_ok() && fs::write(&path, r.text().replace('\n', "\r\n")).is_ok() {
+            r.log = Some(path);
+        }
+        r
+    }
+}
+
+// ---------------------------------------------------------------- progress --
+
+/// main.dol as one flat image, read once per file.
+static IMAGE: Mutex<Option<(PathBuf, Arc<(u32, Vec<u8>)>)>> = Mutex::new(None);
+
+/// One piece of the game: a source unit from splits.txt, or (without splits)
+/// a library guessed from the function names.
+#[derive(Clone, Debug, Default)]
+pub struct UnitProgress {
+    pub name: String,
+    pub total: usize,
+    pub found: usize,
+    pub unmatched: usize,
+    pub unfound: usize,
+    pub pass: usize,
+    pub warn: usize,
+    pub fail: usize,
+}
+
+impl UnitProgress {
+    pub fn tested(&self) -> usize {
+        self.pass + self.warn + self.fail
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name, "total": self.total, "found": self.found,
+            "unmatched": self.unmatched, "unfound": self.unfound,
+            "pass": self.pass, "warn": self.warn, "fail": self.fail,
+        })
+    }
+
+    fn from_json(v: &Value) -> UnitProgress {
+        let n = |k: &str| v[k].as_u64().unwrap_or(0) as usize;
+        UnitProgress {
+            name: v["name"].as_str().unwrap_or("").to_string(),
+            total: n("total"),
+            found: n("found"),
+            unmatched: n("unmatched"),
+            unfound: n("unfound"),
+            pass: n("pass"),
+            warn: n("warn"),
+            fail: n("fail"),
+        }
+    }
+}
+
+/// The game's progress: totals, each piece, and per-function test verdicts,
+/// saved to <ID>-recompiled\debug\progress.json with a history of updates.
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub time: u64,
+    pub overall: UnitProgress,
+    pub units: Vec<UnitProgress>,
+    /// Function address -> verdict of its last test.
+    pub verdicts: HashMap<u32, Verdict>,
+    /// Earlier updates (oldest first): time and overall numbers.
+    pub history: Vec<(u64, UnitProgress)>,
+    /// splits.txt units, or library names guessed from function names.
+    pub from_splits: bool,
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Library a function belongs to, from its name: OSInit -> OS, GXSetFog -> GX.
+fn name_group(name: &str) -> String {
+    if generic_name(name) {
+        return "(unnamed)".into();
+    }
+    let n = name.trim_start_matches('_');
+    let caps: String = n.chars().take_while(|c| c.is_ascii_uppercase()).collect();
+    if caps.len() >= 2 && caps.len() <= 6 {
+        // "GXSetFog" -> "GXS" + lowercase: drop the first letter of the next word.
+        let rest = &n[caps.len()..];
+        let g = if rest.starts_with(|c: char| c.is_ascii_lowercase()) { &caps[..caps.len() - 1] } else { &caps[..] };
+        if g.len() >= 2 {
+            return g.to_string();
+        }
+    }
+    if name.contains("::") || name.contains("__") {
+        return "C++".into();
+    }
+    "game".into()
+}
+
+impl Analysis {
+    fn image(&self) -> Result<Arc<(u32, Vec<u8>)>, String> {
+        let mut g = IMAGE.lock().unwrap();
+        if let Some((p, img)) = g.as_ref() {
+            if *p == self.paths.dol {
+                return Ok(img.clone());
+            }
+        }
+        let dol = fs::read(&self.paths.dol).map_err(|e| format!("{}: {e}", self.paths.dol.display()))?;
+        let img = Arc::new(crate::ops::flat_image(&dol).ok_or("main.dol has no sections")?);
+        *g = Some((self.paths.dol.clone(), img.clone()));
+        Ok(img)
+    }
+
+    /// Code ranges of each source unit in splits.txt (next to symbols.txt).
+    fn split_units(&self) -> Vec<(String, Vec<(u32, u32)>)> {
+        let Some(dir) = self.paths.symbols.as_ref().and_then(|s| s.parent()) else { return Vec::new() };
+        let Ok(text) = fs::read_to_string(dir.join("splits.txt")) else { return Vec::new() };
+        let mut units: Vec<(String, Vec<(u32, u32)>)> = Vec::new();
+        for line in text.lines() {
+            if !line.starts_with(char::is_whitespace) {
+                let l = line.trim();
+                if let Some(u) = l.strip_suffix(':') {
+                    if u != "Sections" {
+                        units.push((u.to_string(), Vec::new()));
+                    }
+                }
+                continue;
+            }
+            let t = line.trim();
+            if !(t.starts_with(".text") || t.starts_with(".init")) {
+                continue;
+            }
+            let get = |k: &str| t.find(k).and_then(|p| parse_addr(t[p + k.len()..].split_whitespace().next().unwrap_or("")));
+            if let (Some(u), Some(a), Some(b)) = (units.last_mut(), get("start:"), get("end:")) {
+                u.1.push((a, b));
+            }
+        }
+        units.retain(|u| !u.1.is_empty());
+        units
+    }
+
+    /// Addresses of the functions in one piece (as named in the progress).
+    pub fn unit_functions(&self, name: &str) -> Option<HashSet<u32>> {
+        let units = self.split_units();
+        let rows = self.rows();
+        let set: HashSet<u32> = if units.is_empty() {
+            rows.iter().filter(|r| name_group(&r.name) == name).map(|r| r.addr).collect()
+        } else {
+            let ranges = &units.iter().find(|u| u.0 == name)?.1;
+            rows.iter().filter(|r| ranges.iter().any(|(a, b)| r.addr >= *a && r.addr < *b)).map(|r| r.addr).collect()
+        };
+        Some(set)
+    }
+
+    fn progress_path(&self) -> PathBuf {
+        self.paths.logs_dir.join("progress.json")
+    }
+
+    /// The last saved progress, if Update progress was ever run.
+    pub fn load_progress(&self) -> Option<Progress> {
+        let v: Value = serde_json::from_str(&fs::read_to_string(self.progress_path()).ok()?).ok()?;
+        let mut p = Progress {
+            time: v["time"].as_u64().unwrap_or(0),
+            overall: UnitProgress::from_json(&v["overall"]),
+            from_splits: v["from_splits"].as_bool().unwrap_or(false),
+            ..Default::default()
+        };
+        p.units = v["units"].as_array().map(|a| a.iter().map(UnitProgress::from_json).collect()).unwrap_or_default();
+        if let Some(m) = v["verdicts"].as_object() {
+            for (k, val) in m {
+                let verdict = match val.as_str() {
+                    Some("PASS") => Verdict::Pass,
+                    Some("WARN") => Verdict::Warn,
+                    _ => Verdict::Fail,
+                };
+                if let Some(a) = parse_addr(k) {
+                    p.verdicts.insert(a, verdict);
+                }
+            }
+        }
+        if let Some(h) = v["history"].as_array() {
+            p.history = h.iter().map(|e| (e["time"].as_u64().unwrap_or(0), UnitProgress::from_json(e))).collect();
+        }
+        Some(p)
+    }
+
+    /// Counts every piece of the game and tests every function, then saves it.
+    pub fn update_progress(&self) -> Result<Progress, String> {
+        let old = self.load_progress();
+        let rows = self.rows();
+        let units = self.split_units();
+        let from_splits = !units.is_empty();
+        let mut ranges: Vec<(u32, u32, usize)> =
+            units.iter().enumerate().flat_map(|(i, u)| u.1.iter().map(move |r| (r.0, r.1, i))).collect();
+        ranges.sort();
+        let mut by_name: BTreeMap<String, UnitProgress> = BTreeMap::new();
+        let mut overall = UnitProgress { name: "all".into(), ..Default::default() };
+        let mut verdicts = HashMap::new();
+        for r in &rows {
+            let unit = if from_splits {
+                let i = ranges.partition_point(|x| x.0 <= r.addr);
+                match i.checked_sub(1).map(|i| ranges[i]) {
+                    Some((a, b, u)) if r.addr >= a && r.addr < b => units[u].0.clone(),
+                    _ => "(not in splits)".into(),
+                }
+            } else {
+                name_group(&r.name)
+            };
+            let verdict = if r.func.is_some() {
+                self.test_quiet(&format!("0x{:08X}", r.addr)).map(|t| t.verdict).unwrap_or(Verdict::Fail)
+            } else {
+                Verdict::Fail
+            };
+            verdicts.insert(r.addr, verdict);
+            let u = by_name.entry(unit.clone()).or_insert_with(|| UnitProgress { name: unit, ..Default::default() });
+            for x in [&mut overall, u] {
+                x.total += 1;
+                match r.category {
+                    Category::Found => x.found += 1,
+                    Category::Unmatched => x.unmatched += 1,
+                    Category::Unfound => x.unfound += 1,
+                }
+                match verdict {
+                    Verdict::Pass => x.pass += 1,
+                    Verdict::Warn => x.warn += 1,
+                    Verdict::Fail => x.fail += 1,
+                }
+            }
+        }
+        let mut history = old.as_ref().map(|o| o.history.clone()).unwrap_or_default();
+        let p = Progress {
+            time: now_unix(),
+            overall,
+            units: by_name.into_values().collect(),
+            verdicts,
+            history: Vec::new(),
+            from_splits,
+        };
+        history.push((p.time, p.overall.clone()));
+        if history.len() > 200 {
+            history.drain(..history.len() - 200);
+        }
+        let mut p = p;
+        p.history = history;
+        let json = json!({
+            "game": self.paths.id,
+            "time": p.time,
+            "from_splits": p.from_splits,
+            "overall": p.overall.to_json(),
+            "units": p.units.iter().map(|u| u.to_json()).collect::<Vec<_>>(),
+            "verdicts": p.verdicts.iter().map(|(a, v)| (hex(*a), json!(v.label()))).collect::<serde_json::Map<_, _>>(),
+            "history": p.history.iter().map(|(t, u)| { let mut v = u.to_json(); v["time"] = json!(t); v }).collect::<Vec<_>>(),
+        });
+        fs::create_dir_all(&self.paths.logs_dir).map_err(|e| e.to_string())?;
+        fs::write(self.progress_path(), serde_json::to_string_pretty(&json).unwrap_or_default()).map_err(|e| e.to_string())?;
+        Ok(p)
+    }
+}
+
+impl Progress {
+    pub fn to_json(&self, units: bool) -> Value {
+        let mut v = json!({
+            "time": self.time,
+            "pieces_from": if self.from_splits { "splits.txt" } else { "function names" },
+            "overall": self.overall.to_json(),
+            "history": self.history.iter().map(|(t, u)| json!({"time": t, "found": u.found, "total": u.total, "pass": u.pass})).collect::<Vec<_>>(),
+        });
+        if units {
+            v["units"] = json!(self.units.iter().map(|u| u.to_json()).collect::<Vec<_>>());
+        }
+        v
+    }
 }

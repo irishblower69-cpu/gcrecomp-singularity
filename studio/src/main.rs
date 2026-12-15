@@ -3,6 +3,7 @@
 //!   Library       import discs; gathers each game's assets in one place
 //!   Decompile     DOL -> assembly + symbols (decomp-toolkit), C code (Ghidra)
 //!   Recompile     DOL -> Rust (GCRecomp) -> native game.exe
+//!   Functions     found / unfound / unmatched functions, search, per-function test + log
 //!   Debug         every function's status, code and issues; runs the game with
 //!                 debug switches and sorts its log (also `--cli debug`, JSON)
 //!   Dependencies  checks / downloads the external tools; DEPENDENCIES.txt
@@ -11,6 +12,7 @@
 
 mod debug;
 mod debug_ui;
+mod functions_ui;
 mod disc;
 mod gcdata;
 mod jobs;
@@ -37,6 +39,7 @@ enum Page {
     Library,
     Decompile,
     Recompile,
+    Functions,
     Debug,
     Dependencies,
 }
@@ -131,6 +134,7 @@ struct App {
     deps: Vec<Option<PathBuf>>,
     last_output: Option<PathBuf>,
     dbg: DebugState,
+    fx: functions_ui::FunctionsState,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -215,6 +219,7 @@ impl App {
                 switches: vec![false; debug::SWITCHES.len()],
                 ..Default::default()
             },
+            fx: functions_ui::FunctionsState::default(),
             root,
         };
         app.refresh_deps();
@@ -230,6 +235,7 @@ impl App {
                 Some("decompile") => Page::Decompile,
                 Some("recompile") => Page::Recompile,
                 Some("debug") => Page::Debug,
+                Some("functions") => Page::Functions,
                 Some("dependencies") => Page::Dependencies,
                 _ => Page::Library,
             };
@@ -1164,7 +1170,21 @@ impl eframe::App for App {
                 if let Some(a) = self.dbg.analysis.as_mut() {
                     a.reload_run();
                 }
-                self.dbg.view = DebugView::Issues;
+                self.fx.rows = None;
+                if self.fx.retest_after_job {
+                    self.fx.retest_after_job = false;
+                    if let (Some(addr), Some(a)) = (self.fx.selected, &self.dbg.analysis) {
+                        self.fx.report = Some(functions_ui::test_or_error(a, addr));
+                    }
+                } else {
+                    self.dbg.view = DebugView::Issues;
+                }
+            }
+            if self.fx.reload_progress {
+                self.fx.reload_progress = false;
+                if let Some(a) = &self.dbg.analysis {
+                    self.fx.progress = a.load_progress();
+                }
             }
             if self.dec.game.is_empty() && self.dec.file.is_empty() {
                 if let Some(g) = self.games.first() {
@@ -1183,6 +1203,7 @@ impl eframe::App for App {
                     (Page::Library, "Library", "Your games and their assets"),
                     (Page::Decompile, "Decompile", "DOL -> assembly / C"),
                     (Page::Recompile, "Recompile", "DOL -> Rust -> .exe"),
+                    (Page::Functions, "Functions", "Found / unfound / unmatched, search, test"),
                     (Page::Debug, "Debug", "Functions, issues, test runs"),
                     (Page::Dependencies, "Dependencies", "Tools and downloads"),
                 ] {
@@ -1217,6 +1238,7 @@ impl eframe::App for App {
                         Page::Library => self.page_library(ui),
                         Page::Decompile => self.page_decompile(ui),
                         Page::Recompile => self.page_recompile(ui),
+                        Page::Functions => self.page_functions(ui),
                         Page::Debug => self.page_debug(ui),
                         Page::Dependencies => self.page_deps(ui),
                     }
