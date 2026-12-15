@@ -21,6 +21,7 @@ mod library;
 mod ops;
 mod programs;
 mod source;
+mod symmatch;
 mod tools;
 mod toolsrun;
 
@@ -1197,6 +1198,13 @@ impl eframe::App for App {
                 self.dbg.tools.reload_after_job = false;
                 self.dbg.tools.run = None;
                 self.dbg.view = DebugView::Tools;
+            }
+            if self.fx.reload_symbols {
+                self.fx.reload_symbols = false;
+                if let Some(paths) = self.dbg.analysis.as_ref().map(|a| a.paths.clone()) {
+                    self.dbg.analysis = Some(debug::Analysis::load(paths, &ops::runtime_hooks()));
+                    self.fx.rows = None;
+                }
             }
             if self.fx.reload_progress {
                 self.fx.reload_progress = false;

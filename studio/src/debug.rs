@@ -1044,6 +1044,9 @@ pub fn cli(root: &Path, rec_out: &Path, dec_out: &Path, args: &[String]) -> i32 
     let paths = Paths::new(game, &rec, &dec);
     let cmd = pos.get(1).copied().unwrap_or("summary");
     let rest = &pos[pos.len().min(2)..];
+    if cmd == "symbols" {
+        return crate::symmatch::cli(root, &games, game, rest);
+    }
     if cmd == "switches" {
         out(json!(SWITCHES.iter().map(|(k, v, d)| json!({ "name": k, "value": v, "what": d })).collect::<Vec<_>>()));
         return 0;
@@ -1213,6 +1216,11 @@ fn help_json(games: &[Game]) -> Value {
             "log": "issues, call trace and hot functions of the last run",
             "run [seconds=30] [SWITCH ...] [NAME=VALUE ...] [autopress=600:START,900:A] [screenshots] [log=debug]": "run game.exe, save the log, return its issues",
             "switches": "debug switches for run",
+            "symbols [status]": "how many functions have real names, and the signature sets available",
+            "symbols match [from=<ID>] [dry]": "name generic fn_ functions: by masked-instruction fingerprints against the built-in SDK signatures (+ <studio>\\signatures\\*.sig), or against another library game with names (other region/revision/same engine); names spread along the call graph. Writes symbols.txt (backup kept)",
+            "symbols import <file.map|file.csv|symbols.txt> [dry]": "names from a CodeWarrior/Dolphin map, Ghidra/IDA CSV or decomp-toolkit symbols.txt for this DOL",
+            "symbols learn": "save this game's named functions as <studio>\\signatures\\<ID>.sig for matching other games",
+            "symbols undo": "restore symbols.txt from before the last match/import",
             "tools run [seconds=30] [func=<name|addr>] [hit=1] [state] [dump] [watch] [ring=2000] [mem=addr:len:r|w|rw,...] [strict=0|1|stop] [sdk] [mmio] [threads] [gx=frame:count] [markers] [skip=name[=r3],...] [record] [play=<.gcin|.dtm>] [autopress=...] [NAME=VALUE ...]": "run with the runtime debug tools (CPU state before/after with paired singles and GQRs, call ring, stack backtraces, memory watchpoints, guard checks, missing indirect targets, SDK call log, MMIO monitor, thread/interrupt log with deadlock detection, GX FIFO dump + TEV/texture state, snapshots, overrides, input record/replay); returns a summary",
             "tools results [summary|state|ring|memwatch|badmem|missing|sdk|mmio|threads|gx|snapshots|crash] [dir=<run-*.tools>]": "read the latest tools run (or dir=)",
             "tools mem <addr|symbol> [len=256] [aram] [snap=N] [layout=\"u32 a; f32 b\"]": "hex + typed view of memory in a snapshot (default: the latest)",

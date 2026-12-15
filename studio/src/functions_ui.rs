@@ -30,6 +30,14 @@ pub(crate) struct FunctionsState {
     pub unfinished_only: bool,
     /// List only this piece's functions (name, addresses).
     pub unit_only: Option<(String, std::collections::HashSet<u32>)>,
+    /// Symbol matching view instead of the list.
+    pub show_symbols: bool,
+    /// Load the analysis again when the naming job finishes.
+    pub reload_symbols: bool,
+    /// Library game to take names from ("" = signature databases).
+    pub sym_reference: String,
+    /// Last match result (message, renames), filled by the job.
+    pub sym_result: std::sync::Arc<std::sync::Mutex<Option<(String, Vec<crate::symmatch::Rename>, bool)>>>,
 }
 
 impl Default for FunctionsState {
@@ -49,6 +57,10 @@ impl Default for FunctionsState {
             unit_filter: String::new(),
             unfinished_only: false,
             unit_only: None,
+            show_symbols: false,
+            reload_symbols: false,
+            sym_reference: String::new(),
+            sym_result: Default::default(),
         }
     }
 }
@@ -100,16 +112,22 @@ impl App {
             self.fx.rows = Some(a.rows());
         }
         ui.horizontal(|ui| {
-            for (progress, name) in [(false, "Function list"), (true, "Progress")] {
+            for (view, name) in [(0, "Function list"), (1, "Progress"), (2, "Symbols")] {
+                let cur = if self.fx.show_symbols { 2 } else { self.fx.show_progress as i32 };
                 if ui
-                    .selectable_label(self.fx.show_progress == progress, RichText::new(name).size(16.0).strong())
+                    .selectable_label(cur == view, RichText::new(name).size(16.0).strong())
                     .clicked()
                 {
-                    self.fx.show_progress = progress;
+                    self.fx.show_progress = view == 1;
+                    self.fx.show_symbols = view == 2;
                 }
             }
         });
         ui.separator();
+        if self.fx.show_symbols {
+            egui::ScrollArea::vertical().id_salt("sym_page").show(ui, |ui| self.fx_symbols(ui, &ctx));
+            return;
+        }
         if self.fx.show_progress {
             self.fx_progress(ui, &ctx);
             return;
@@ -409,6 +427,144 @@ fn when(t: u64) -> String {
 }
 
 impl App {
+    /// Name the game's generic functions (crate::symmatch).
+    fn fx_symbols(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::symmatch;
+        let Some(paths) = self.dbg.analysis.as_ref().map(|a| a.paths.clone()) else { return };
+        let Some(game) = self.games.iter().find(|g| g.id == paths.id).cloned() else {
+            ui.label(RichText::new("This game is not in the library.").color(DIM));
+            return;
+        };
+        ui.label(RichText::new("Give the recompiler real names for anonymous functions (fn_8001A4B0). Names are written into the game's symbols.txt (a backup is kept for Undo); recompile afterwards so the generated Rust, native debuggers and the runtime debug tools (call trace, crash handler, indirect-jump trap) all show them.").color(DIM));
+        ui.add_space(4.0);
+        let rows = self.fx.rows.as_ref();
+        if let Some(rows) = rows {
+            let unnamed = rows.iter().filter(|r| r.category == Category::Unmatched).count();
+            ui.label(format!("{} functions, {unnamed} without a real name.", rows.len()));
+        }
+        let (sigs, sets) = symmatch::all_signatures(&self.root);
+        let busy = self.job.running();
+        let mut action: Option<(&'static str, bool)> = None;
+        egui::Grid::new("sym_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label(RichText::new("SDK signatures").strong());
+            ui.vertical(|ui| {
+                ui.label(RichText::new(format!("{} functions: {}", sigs.len(), sets.join(", "))).color(DIM));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Preview")).on_hover_text("Show what would be named, change nothing").clicked() {
+                        action = Some(("sig", true));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Name functions").strong().color(ACCENT)))
+                        .on_hover_text("Fingerprint every function (PowerPC instructions with call targets, SDA offsets and lis/addi addresses masked out), match against the Dolphin SDK / MSL / TRK / runtime / zlib signatures and every <studio>\\signatures\\*.sig, then spread names along the call graph")
+                        .clicked()
+                    {
+                        action = Some(("sig", false));
+                    }
+                });
+            });
+            ui.end_row();
+            ui.label(RichText::new("From another game").strong());
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Another region / revision / demo of this game, or a game on the same engine, that has names.").color(DIM));
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("sym_ref")
+                        .selected_text(if self.fx.sym_reference.is_empty() { "pick a game".to_string() } else { self.fx.sym_reference.clone() })
+                        .show_ui(ui, |ui| {
+                            for g in self.games.iter().filter(|g| g.id != game.id) {
+                                ui.selectable_value(&mut self.fx.sym_reference, g.id.clone(), format!("{} {}", g.id, g.title));
+                            }
+                        });
+                    let ok = !busy && !self.fx.sym_reference.is_empty();
+                    if ui.add_enabled(ok, egui::Button::new("Preview")).clicked() {
+                        action = Some(("ref", true));
+                    }
+                    if ui.add_enabled(ok, egui::Button::new(RichText::new("Name functions").strong().color(ACCENT))).clicked() {
+                        action = Some(("ref", false));
+                    }
+                });
+            });
+            ui.end_row();
+            ui.label(RichText::new("Import a symbol file").strong());
+            ui.vertical(|ui| {
+                ui.label(RichText::new("CodeWarrior or Dolphin .map, Ghidra / IDA function CSV, or a decomp-toolkit symbols.txt for this exact DOL (dtk map symbol / a decomp repo).").color(DIM));
+                if ui.add_enabled(!busy, egui::Button::new("Choose file and import...")).clicked() {
+                    action = Some(("import", false));
+                }
+            });
+            ui.end_row();
+            ui.label(RichText::new("Share").strong());
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!busy, egui::Button::new("Learn this game's names"))
+                    .on_hover_text("Save this game's named functions to <studio>\\signatures\\<ID>.sig, so other games are matched against them too")
+                    .clicked()
+                {
+                    action = Some(("learn", false));
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Undo last naming")).on_hover_text("Put symbols.txt back as it was before the last Name / Import").clicked() {
+                    action = Some(("undo", false));
+                }
+            });
+            ui.end_row();
+        });
+        if let Some((what, dry)) = action {
+            let root = self.root.clone();
+            let reference = self.games.iter().find(|g| g.id == self.fx.sym_reference).cloned();
+            let file = if what == "import" {
+                match rfd::FileDialog::new()
+                    .add_filter("Symbols", &["map", "csv", "txt", "tsv"])
+                    .pick_file()
+                {
+                    Some(f) => Some(f),
+                    None => return,
+                }
+            } else {
+                None
+            };
+            let out = self.fx.sym_result.clone();
+            *out.lock().unwrap() = None;
+            if !dry {
+                self.fx.reload_symbols = true;
+            }
+            let g = game.clone();
+            self.start(ctx, &format!("Symbols {}", g.id), move |c| {
+                let r = match what {
+                    "sig" => symmatch::run_signatures(&root, &g, dry),
+                    "ref" => symmatch::run_reference(&g, reference.as_ref().ok_or("pick a game")?, dry),
+                    "import" => symmatch::run_import(&g, file.as_deref().unwrap(), dry),
+                    "learn" => symmatch::run_learn(&root, &g).map(|m| (Vec::new(), m)),
+                    _ => symmatch::undo(&g.dir.join("symbols.txt")).map(|b| (Vec::new(), format!("Restored symbols.txt from {}", b.display()))),
+                }?;
+                c.log(&r.1);
+                let msg = r.1.clone();
+                *out.lock().unwrap() = Some((r.1, r.0, dry));
+                Ok(msg)
+            });
+        }
+        let res = self.fx.sym_result.lock().unwrap().clone();
+        if let Some((msg, renames, dry)) = res {
+            ui.separator();
+            ui.label(RichText::new(&msg).color(if dry { WARN } else { OK }));
+            if dry && !renames.is_empty() {
+                ui.label(RichText::new("Preview only: press Name functions to write these.").color(DIM));
+            }
+            egui::Grid::new("sym_rows").striped(true).num_columns(4).show(ui, |ui| {
+                for h in ["Address", "Was", "Now", "How"] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                for r in renames.iter().take(3000) {
+                    ui.monospace(format!("{:08X}", r.addr));
+                    ui.label(RichText::new(&r.old).color(DIM));
+                    ui.label(RichText::new(&r.new).color(OK));
+                    ui.label(RichText::new(&r.how).color(DIM));
+                    ui.end_row();
+                }
+            });
+            if renames.len() > 3000 {
+                ui.label(RichText::new(format!("... and {} more (all in symbols-matched.json after naming)", renames.len() - 3000)).color(DIM));
+            }
+        }
+    }
+
     fn fx_progress(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(paths) = self.dbg.analysis.as_ref().map(|a| a.paths.clone()) else { return };
         let mut update = false;

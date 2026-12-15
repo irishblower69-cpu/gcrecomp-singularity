@@ -43,7 +43,8 @@ How to work:
    Say which group each one is in.
 5. Fix the cause where it lives. Translation bugs go in `gcrecomp-core/src/recompiler/`;
    the hardware/SDK runtime is `studio/play/src/`; missing functions go in the game's
-   `symbols.txt` / `splits.txt`. Don't patch the generated `lib.rs` by hand: it's
+   `symbols.txt` / `splits.txt` (unnamed `fn_` functions: `--cli debug <ID> symbols match dry`,
+   then without `dry`, then recompile; see AI-DEBUGGING.md "Naming functions"). Don't patch the generated `lib.rs` by hand: it's
    regenerated.
 6. Rebuild (`setup.ps1 -Build`), recompile and build the game, then `run` again.
    Report the issue counts before and after.

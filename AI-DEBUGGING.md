@@ -146,6 +146,37 @@ Limits, honestly:
 - The **CPU state** tool runs the function once between the two dumps, inside the game
   at its real call, so the "after" is that real call's result.
 
+## Naming functions (Functions > Symbols)
+
+Unnamed functions (`fn_8001A4B0`) can get real names before recompiling. Every result goes
+into the game's `symbols.txt`, which the recompiler reads. So the generated Rust, native
+debuggers and the runtime tools (call trace, crash handler, indirect-jump trap) all use the
+same names. A backup is kept, and `symbols undo` restores it.
+
+| Command | What it does |
+|---|---|
+| `debug <ID> symbols` | counts of named / generic functions and the signature sets available |
+| `debug <ID> symbols match [dry]` | fingerprint every function and match it against the built-in SDK signatures plus `<studio>\signatures\*.sig`, then spread names along the call graph |
+| `debug <ID> symbols match from=<ID2> [dry]` | the same against another library game with names (another region, revision or demo, or a game on the same engine) |
+| `debug <ID> symbols import <file> [dry]` | names by address from a CodeWarrior/Dolphin `.map`, a Ghidra/IDA function CSV, or a decomp-toolkit `symbols.txt` for this exact DOL |
+| `debug <ID> symbols learn` | save this game's named functions as `<studio>\signatures\<ID>.sig` |
+| `debug <ID> symbols undo` | put `symbols.txt` back as it was before the last match or import |
+
+How matching works:
+
+- **Fingerprint:** each function's instructions with `bl` targets, r2/r13 SDA offsets, and
+  the halves of `lis`-built addresses masked out, plus its size. A fingerprint that is unique
+  on both sides gives the name.
+- **Loose fingerprint:** opcodes only, used for functions of 12+ instructions that are still
+  unnamed. It catches the same SDK function from a slightly different SDK version.
+- **Call graph:** a matched function calls the same functions, in the same order, as its
+  reference, so its callees are named too.
+- **Built-in set:** the Dolphin SDK, MSL, TRK, the PPC runtime and zlib, learned from Gauntlet:
+  Dark Legacy (888 functions). Games on a newer SDK match less of it. Learn a named game with
+  a newer SDK to add more.
+
+Recompile after naming.
+
 ## A typical loop
 
 ```powershell
