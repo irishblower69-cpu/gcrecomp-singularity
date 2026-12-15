@@ -1,0 +1,11 @@
+[package]
+name = "gcrecomp-gx"
+version.workspace = true
+edition.workspace = true
+description = "GameCube GX command-stream processor: FIFO, vertex/texture decode, XF, TEV"
+
+[dependencies]
+log = { workspace = true }
+
+[dev-dependencies]
+naga = { version = "0.19", features = ["wgsl-in"] }

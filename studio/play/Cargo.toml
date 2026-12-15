@@ -1,0 +1,30 @@
+[package]
+name = "gcrecomp-play"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Generic native runtime for games recompiled by GCRecomp Studio (OS, VI, GX, PAD, CARD, DVD, AI/DSP/ARAM)"
+
+# Lives at <source>/play in the tree GCRecomp Studio unpacks and builds:
+#   cargo build --profile game -p gcrecomp-play
+[[bin]]
+name = "play"
+path = "src/main.rs"
+
+[dependencies]
+recompiled = { path = "../recompiled" }
+gcrecomp-core = { path = "../gcrecomp-core" }
+gcrecomp-gx = { path = "../gcrecomp-gx" }
+gcrecomp-ax = { path = "../gcrecomp-ax" }
+sdl2 = { version = "0.35", features = ["hidapi"] }
+pollster = "0.3"
+png = "0.17"
+log = { workspace = true }
+env_logger = "0.11"
+anyhow = { workspace = true }
+winit = { workspace = true }
+rfd = "0.15"
+nod = "1.4"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+wgpu = { workspace = true }

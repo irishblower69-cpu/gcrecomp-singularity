@@ -1,0 +1,30 @@
+[package]
+name = "game"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "game"
+path = "src/main.rs"
+
+[dependencies]
+recompiled = { path = "../recompiled" }
+gcrecomp-core = { path = "../gcrecomp-core" }
+gcrecomp-gx = { path = "../gcrecomp-gx" }
+gcrecomp-ax = { path = "../gcrecomp-ax" }
+sdl2 = "0.35"
+pollster = "0.3"
+png = "0.17"
+gilrs = "0.10"
+gcrecomp-runtime = { path = "../gcrecomp-runtime" }
+gcrecomp-ui = { path = "../gcrecomp-ui" }
+gcrecomp-lua = { path = "../gcrecomp-lua" }
+log = { workspace = true }
+env_logger = "0.11"
+anyhow = { workspace = true }
+winit = { workspace = true }
+rfd = "0.15"
+wgpu = { workspace = true }
+zstd = { workspace = true }

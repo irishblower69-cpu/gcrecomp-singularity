@@ -1,0 +1,958 @@
+//! Render-thread side of graphics: draws [`Frame`]s from the game thread with
+//! wgpu, using TEV-generated shaders cached by shader key + pixel-op state.
+
+use crate::gx_host::{DrawCmd, Frame, Texture};
+use gcrecomp_gx::tev;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// EFB size in GameCube pixels (640x528 is the hardware maximum).
+const EFB_W: u32 = 640;
+const EFB_H: u32 = 528;
+
+/// Scales the XFB copy region of the EFB texture to the whole window.
+/// Debug/remote control: save the next presented frame to this PNG path.
+pub static SHOT_REQUEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+const BLIT_WGSL: &str = r#"
+struct Rect { rect: vec4<f32> }
+@group(0) @binding(0) var efb: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<uniform> r: Rect;
+struct VO { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> VO {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: VO;
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = r.rect.xy + vec2<f32>(p.x, 1.0 - p.y) * r.rect.zw;
+    return o;
+}
+@fragment fn fs(v: VO) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureSample(efb, smp, v.uv).rgb, 1.0);
+}
+"#;
+/// clip(4) + color0(4) + color1(4) + tex0..7(3 each) floats.
+const VERTEX_FLOATS: usize = 4 + 4 + 4 + 8 * 3;
+
+pub struct GxRenderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    depth: wgpu::TextureView,
+    /// Offscreen EFB at `efb_scale`x resolution; frames are drawn here in EFB
+    /// coordinates, then the XFB copy region is blitted to the window.
+    efb: wgpu::TextureView,
+    efb_scale: f32,
+    /// MSAA sample count for EFB rendering (1 = off). With MSAA the frame is
+    /// drawn into `efb_msaa` and resolved into `efb`.
+    msaa: u32,
+    efb_msaa: Option<wgpu::TextureView>,
+    blit_layout: wgpu::BindGroupLayout,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_sampler: wgpu::Sampler,
+    uniform_layout: wgpu::BindGroupLayout,
+    texture_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: HashMap<(u64, u64), Arc<wgpu::RenderPipeline>>,
+    textures: HashMap<u64, Arc<wgpu::TextureView>>,
+    samplers: HashMap<(u32, u32, bool, bool), Arc<wgpu::Sampler>>,
+    blank: Arc<wgpu::TextureView>,
+    /// Texture bind groups keyed by the bound textures + samplers; a level frame
+    /// has thousands of draws over a few hundred distinct combinations.
+    texture_groups: HashMap<u64, Arc<wgpu::BindGroup>>,
+}
+
+impl GxRenderer {
+    pub fn new(window: Arc<winit::window::Window>) -> anyhow::Result<Self> {
+        let instance = wgpu::Instance::default();
+        let surface = instance.create_surface(window.clone())?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .ok_or_else(|| anyhow::anyhow!("no GPU adapter"))?;
+        let info = adapter.get_info();
+        log::info!("[gx] GPU: {} ({:?})", info.name, info.backend);
+        // 2x/8x MSAA need adapter-specific format features; 4x always works.
+        let format_features =
+            adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("gx"),
+                required_features: format_features,
+                required_limits: wgpu::Limits {
+                    max_sampled_textures_per_shader_stage: 16,
+                    max_samplers_per_shader_stage: 16,
+                    ..wgpu::Limits::default()
+                },
+            },
+            None,
+        ))?;
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or_else(|| anyhow::anyhow!("surface unsupported"))?;
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        // COPY_SRC lets debug screenshots read the presented image back.
+        config.usage |= wgpu::TextureUsages::COPY_SRC;
+        surface.configure(&device, &config);
+        let msaa = Self::pick_msaa(&adapter, config.format, crate::settings::get().msaa);
+
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tev uniforms"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let mut entries = Vec::new();
+        for i in 0..8 {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: i,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        for i in 0..8 {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: 8 + i,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            });
+        }
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tev textures"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tev"),
+            bind_group_layouts: &[&uniform_layout, &texture_layout],
+            push_constant_ranges: &[],
+        });
+        let efb_scale = Self::efb_scale(&config);
+        let (efb, efb_msaa, depth) = Self::make_targets(&device, &config, efb_scale, msaa);
+        let (blit_layout, blit_pipeline) = Self::make_blit(&device, config.format);
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let blank = Arc::new(Self::upload(&device, &queue, 1, 1, &[255, 255, 255, 255]));
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            depth,
+            efb,
+            efb_scale,
+            msaa,
+            efb_msaa,
+            blit_layout,
+            blit_pipeline,
+            blit_sampler,
+            uniform_layout,
+            texture_layout,
+            pipeline_layout,
+            pipelines: HashMap::new(),
+            textures: HashMap::new(),
+            samplers: HashMap::new(),
+            blank,
+            texture_groups: HashMap::new(),
+        })
+    }
+
+    /// EFB resolution multiplier: the 480-line GameCube frame is rendered at the
+    /// chosen resolution's height (360p .. 4K), or the window's if larger.
+    fn efb_scale(config: &wgpu::SurfaceConfiguration) -> f32 {
+        let wanted = crate::settings::get().height.max(config.height);
+        (wanted as f32 / 480.0).clamp(0.75, 5.0)
+    }
+
+    /// Where the game image goes in the window: centred at 4:3 (or 16:9 with the
+    /// widescreen patch), black bars elsewhere. (x, y, w, h) in pixels.
+    fn output_rect(&self) -> [f32; 4] {
+        let (ww, wh) = (self.config.width as f32, self.config.height as f32);
+        let aspect = if crate::settings::widescreen() { 16.0 / 9.0 } else { 4.0 / 3.0 };
+        let (w, h) = if ww / wh > aspect { (wh * aspect, wh) } else { (ww, ww / aspect) };
+        [((ww - w) / 2.0).floor(), ((wh - h) / 2.0).floor(), w.round(), h.round()]
+    }
+
+    /// The highest MSAA sample count <= `wanted` that both the colour and depth
+    /// formats support on this GPU.
+    fn pick_msaa(adapter: &wgpu::Adapter, format: wgpu::TextureFormat, wanted: u32) -> u32 {
+        let ok = |n: u32| {
+            [format, wgpu::TextureFormat::Depth32Float].iter().all(|f| {
+                adapter.get_texture_format_features(*f).flags.sample_count_supported(n)
+            })
+        };
+        let n = [8, 4, 2, 1].into_iter().find(|&n| n <= wanted.max(1) && ok(n)).unwrap_or(1);
+        if n != wanted.max(1) {
+            log::warn!("[gx] MSAA {wanted}x not supported here; using {n}x");
+        }
+        log::info!("[gx] MSAA {n}x");
+        n
+    }
+
+    /// The EFB colour target (sampled by the blit), the multisampled colour
+    /// target it is resolved from (MSAA only), and the depth buffer.
+    fn make_targets(
+        device: &wgpu::Device,
+        config: &wgpu::SurfaceConfiguration,
+        scale: f32,
+        msaa: u32,
+    ) -> (wgpu::TextureView, Option<wgpu::TextureView>, wgpu::TextureView) {
+        let size = wgpu::Extent3d {
+            width: (EFB_W as f32 * scale).round() as u32,
+            height: (EFB_H as f32 * scale).round() as u32,
+            depth_or_array_layers: 1,
+        };
+        let make = |label, format, usage, samples| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let color = make(
+            "efb",
+            config.format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            1,
+        );
+        let color_msaa = (msaa > 1).then(|| {
+            make("efb msaa", config.format, wgpu::TextureUsages::RENDER_ATTACHMENT, msaa)
+        });
+        let depth = make(
+            "efb depth",
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            msaa,
+        );
+        (color, color_msaa, depth)
+    }
+
+    fn make_blit(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blit"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: "vs",
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs",
+                targets: &[Some(format.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+        (layout, pipeline)
+    }
+
+    fn upload(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> wgpu::TextureView {
+        let size = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            tex.as_image_copy(),
+            rgba,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            size,
+        );
+        tex.create_view(&Default::default())
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.config.width = w;
+        self.config.height = h;
+        self.surface.configure(&self.device, &self.config);
+        self.efb_scale = Self::efb_scale(&self.config);
+        (self.efb, self.efb_msaa, self.depth) =
+            Self::make_targets(&self.device, &self.config, self.efb_scale, self.msaa);
+    }
+
+    fn texture_view(&mut self, t: &Texture) -> Arc<wgpu::TextureView> {
+        if !self.textures.contains_key(&t.hash) {
+            if self.textures.len() > 4096 {
+                self.textures.clear();
+                self.texture_groups.clear();
+            }
+            let view = Self::upload(&self.device, &self.queue, t.width, t.height, &t.rgba);
+            self.textures.insert(t.hash, Arc::new(view));
+        }
+        self.textures[&t.hash].clone()
+    }
+
+    fn sampler(&mut self, t: Option<&Texture>) -> Arc<wgpu::Sampler> {
+        let key = t.map_or((0, 0, true, true), |t| {
+            (t.desc.wrap_s, t.desc.wrap_t, t.desc.mag_linear, t.desc.min_linear)
+        });
+        let device = &self.device;
+        self.samplers
+            .entry(key)
+            .or_insert_with(|| {
+                let wrap = |w: u32| match w {
+                    0 => wgpu::AddressMode::ClampToEdge,
+                    2 => wgpu::AddressMode::MirrorRepeat,
+                    _ => wgpu::AddressMode::Repeat,
+                };
+                let filt = |l: bool| {
+                    if l {
+                        wgpu::FilterMode::Linear
+                    } else {
+                        wgpu::FilterMode::Nearest
+                    }
+                };
+                Arc::new(device.create_sampler(&wgpu::SamplerDescriptor {
+                    address_mode_u: wrap(key.0),
+                    address_mode_v: wrap(key.1),
+                    mag_filter: filt(key.2),
+                    min_filter: filt(key.3),
+                    ..Default::default()
+                }))
+            })
+            .clone()
+    }
+
+    fn pipeline(&mut self, d: &DrawCmd) -> Arc<wgpu::RenderPipeline> {
+        let ops = tev::pixel_ops(&d.state);
+        let ops_key = pixel_ops_key(&ops);
+        let key = (d.shader_key, ops_key);
+        if let Some(p) = self.pipelines.get(&key) {
+            return p.clone();
+        }
+        let source = tev::generate_wgsl(&d.state);
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tev"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let mut attrs = vec![
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 16,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x4,
+                offset: 32,
+                shader_location: 2,
+            },
+        ];
+        for i in 0..8u32 {
+            attrs.push(wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 48 + 12 * i as u64,
+                shader_location: 3 + i,
+            });
+        }
+        let (blend, write_mask) = map_blend(&ops);
+        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tev"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: "vs_main",
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: (VERTEX_FLOATS * 4) as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attrs,
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.config.format,
+                    blend,
+                    write_mask,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Cw,
+                cull_mode: map_cull(&ops),
+                ..Default::default()
+            },
+            depth_stencil: Some(map_depth(&ops)),
+            multisample: wgpu::MultisampleState {
+                count: self.msaa,
+                ..Default::default()
+            },
+            multiview: None,
+        });
+        let p = Arc::new(pipeline);
+        self.pipelines.insert(key, p.clone());
+        p
+    }
+
+    pub fn draw(&mut self, frame: &Frame) -> anyhow::Result<()> {
+        let start = std::time::Instant::now();
+        let r = self.draw_inner(frame);
+        static TOTAL: std::sync::Mutex<(std::time::Duration, u32)> =
+            std::sync::Mutex::new((std::time::Duration::ZERO, 0));
+        let mut t = TOTAL.lock().unwrap();
+        t.0 += start.elapsed();
+        t.1 += 1;
+        if t.1 == 120 {
+            log::info!("[gx] render: {:?} per presented frame", t.0 / 120);
+            *t = Default::default();
+        }
+        r
+    }
+
+    fn draw_inner(&mut self, frame: &Frame) -> anyhow::Result<()> {
+        let output = match self.surface.get_current_texture() {
+            Ok(o) => o,
+            Err(_) => {
+                self.surface.configure(&self.device, &self.config);
+                self.surface.get_current_texture()?
+            }
+        };
+        // Debug screenshots render into an offscreen texture: a minimized or
+        // covered window's swapchain image can't be read back reliably.
+        static DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let shot_path = SHOT_REQUEST
+            .lock()
+            .ok()
+            .and_then(|mut r| r.take())
+            .or_else(|| {
+                let dir = std::env::var("GCRECOMP_SHOT").ok().filter(|_| n % 300 == 150)?;
+                Some(format!("{dir}/shot_{n:05}.png"))
+            });
+        let shot_dir = shot_path;
+        let offscreen = shot_dir.as_ref().map(|_| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shot target"),
+                size: wgpu::Extent3d {
+                    width: self.config.width,
+                    height: self.config.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        let view = match &offscreen {
+            Some(t) => t.create_view(&Default::default()),
+            None => output.texture.create_view(&Default::default()),
+        };
+        let (sx, sy) = (self.efb_scale, self.efb_scale);
+
+        // Build all GPU resources first; the render pass borrows them. Vertices and
+        // uniforms for the whole frame go into one buffer each (uniforms addressed
+        // by dynamic offset): thousands of tiny buffers per frame are too slow.
+        struct Prepared {
+            pipeline: Arc<wgpu::RenderPipeline>,
+            uniform_offset: u32,
+            textures: Arc<wgpu::BindGroup>,
+            first: u32,
+            count: u32,
+            viewport: [f32; 6],
+        }
+        let align = self.device.limits().min_uniform_buffer_offset_alignment as usize;
+        let ubo_size = frame
+            .draws
+            .iter()
+            .map(|d| d.uniforms.len())
+            .max()
+            .unwrap_or(0)
+            .max(16)
+            .next_multiple_of(16);
+        let stride = ubo_size.next_multiple_of(align);
+        let mut ubo = vec![0u8; stride * frame.draws.len().max(1)];
+        let mut floats: Vec<f32> = Vec::new();
+        let mut prepared = Vec::with_capacity(frame.draws.len());
+        for (i, d) in frame.draws.iter().enumerate() {
+            let pipeline = self.pipeline(d);
+            ubo[i * stride..i * stride + d.uniforms.len()].copy_from_slice(&d.uniforms);
+            let textures = self.texture_group(d);
+            let first = (floats.len() / VERTEX_FLOATS) as u32;
+            floats.reserve(d.vertices.len() * VERTEX_FLOATS);
+            for v in &d.vertices {
+                floats.extend_from_slice(&v.clip);
+                floats.extend_from_slice(&v.color[0]);
+                floats.extend_from_slice(&v.color[1]);
+                for t in &v.tex {
+                    floats.extend_from_slice(t);
+                }
+            }
+            prepared.push(Prepared {
+                pipeline,
+                uniform_offset: (i * stride) as u32,
+                textures,
+                first,
+                count: d.vertices.len() as u32,
+                viewport: d.viewport,
+            });
+        }
+        let ubuf = self.create_buffer(&ubo, wgpu::BufferUsages::UNIFORM);
+        let uniforms = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &ubuf,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(ubo_size as u64),
+                }),
+            }],
+        });
+        if floats.is_empty() {
+            floats.resize(VERTEX_FLOATS, 0.0);
+        }
+        let vbuf = self.create_buffer(bytemuck_f32(&floats), wgpu::BufferUsages::VERTEX);
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let c = frame.clear_color;
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("efb"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: self.efb_msaa.as_ref().unwrap_or(&self.efb),
+                    resolve_target: self.efb_msaa.as_ref().map(|_| &self.efb),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: c[0] as f64,
+                            g: c[1] as f64,
+                            b: c[2] as f64,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(frame.clear_depth),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let (fw, fh) = (
+                (EFB_W as f32 * self.efb_scale).round(),
+                (EFB_H as f32 * self.efb_scale).round(),
+            );
+            pass.set_vertex_buffer(0, vbuf.slice(..));
+            for p in &prepared {
+                let [x, y, w, h, zmin, zmax] = p.viewport;
+                // Clamp to the target: wgpu rejects viewports outside it.
+                let (vx, vy) = ((x * sx).clamp(0.0, fw - 1.0), (y * sy).clamp(0.0, fh - 1.0));
+                let vw = (w * sx).min(fw - vx).max(1.0);
+                let vh = (h * sy).min(fh - vy).max(1.0);
+                pass.set_viewport(
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    zmin.clamp(0.0, 1.0),
+                    zmax.clamp(zmin.clamp(0.0, 1.0), 1.0),
+                );
+                pass.set_pipeline(&p.pipeline);
+                pass.set_bind_group(0, &uniforms, &[p.uniform_offset]);
+                pass.set_bind_group(1, &p.textures, &[]);
+                pass.draw(p.first..p.first + p.count, 0..1);
+            }
+        }
+        self.blit(&mut enc, &view, frame.xfb_rect);
+        self.queue.submit([enc.finish()]);
+        if let (Some(dir), Some(t)) = (shot_dir, offscreen.as_ref()) {
+            self.capture(t, &dir, n);
+        }
+        output.present();
+        Ok(())
+    }
+
+    /// Scale the XFB copy region of the EFB to fill `target`.
+    fn blit(&self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, rect: [u32; 4]) {
+        let [x, y, w, h] = rect;
+        let (w, h) = if w == 0 || h == 0 { (EFB_W, 480) } else { (w, h) };
+        let norm = [
+            x as f32 / EFB_W as f32,
+            y as f32 / EFB_H as f32,
+            w as f32 / EFB_W as f32,
+            h as f32 / EFB_H as f32,
+        ];
+        let bytes: Vec<u8> = norm.iter().flat_map(|f| f.to_ne_bytes()).collect();
+        let ubuf = self.create_buffer(&bytes, wgpu::BufferUsages::UNIFORM);
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.efb),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ubuf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("xfb"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.blit_pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        let [x, y, w, h] = self.output_rect();
+        pass.set_viewport(x, y, w, h, 0.0, 1.0);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn texture_group(&mut self, d: &DrawCmd) -> Arc<wgpu::BindGroup> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for t in &d.textures {
+            match t {
+                Some(t) => {
+                    t.hash.hash(&mut h);
+                    (t.desc.wrap_s, t.desc.wrap_t, t.desc.mag_linear, t.desc.min_linear).hash(&mut h);
+                }
+                None => 0u64.hash(&mut h),
+            }
+        }
+        let key = h.finish();
+        if let Some(g) = self.texture_groups.get(&key) {
+            return g.clone();
+        }
+        let mut views = Vec::with_capacity(8);
+        let mut samplers = Vec::with_capacity(8);
+        for t in &d.textures {
+            views.push(match t {
+                Some(t) => self.texture_view(t),
+                None => self.blank.clone(),
+            });
+            samplers.push(self.sampler(t.as_deref()));
+        }
+        let mut entries = Vec::with_capacity(16);
+        for (i, v) in views.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: wgpu::BindingResource::TextureView(v),
+            });
+        }
+        for (i, s) in samplers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 8 + i as u32,
+                resource: wgpu::BindingResource::Sampler(s),
+            });
+        }
+        let group = Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.texture_layout,
+            entries: &entries,
+        }));
+        if self.texture_groups.len() > 8192 {
+            self.texture_groups.clear();
+        }
+        self.texture_groups.insert(key, group.clone());
+        group
+    }
+
+    /// Debug aid: read the presented image back and save it as a PNG.
+    fn capture(&self, tex: &wgpu::Texture, path: &str, _n: u64) {
+        let (w, h) = (self.config.width, self.config.height);
+        let row = (w * 4 + 255) / 256 * 256;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shot"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::ImageCopyBuffer {
+                buffer: &buf,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range();
+        let bgra = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let line = &data[(y * row) as usize..(y * row + w * 4) as usize];
+            for px in line.chunks_exact(4) {
+                if bgra {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                } else {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+        }
+        drop(data);
+        buf.unmap();
+        if let Some(dir) = std::path::Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(f) = std::fs::File::create(&path) {
+            let mut e = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            if let Ok(mut wr) = e.write_header() {
+                let _ = wr.write_image_data(&rgba);
+            }
+        }
+        log::info!("[shot] {path}");
+    }
+
+    fn create_buffer(&self, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        use wgpu::util::DeviceExt;
+        // Uniform buffers need a 16-byte-multiple size.
+        let mut padded;
+        let contents = if data.len() % 16 != 0 || data.is_empty() {
+            padded = data.to_vec();
+            padded.resize((data.len() + 15) / 16 * 16 + if data.is_empty() { 16 } else { 0 }, 0);
+            &padded[..]
+        } else {
+            data
+        };
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents,
+            usage,
+        })
+    }
+}
+
+fn pixel_ops_key(ops: &tev::PixelOps) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ops.hash(&mut h);
+    h.finish()
+}
+
+fn map_factor(f: tev::BlendFactor) -> wgpu::BlendFactor {
+    use tev::BlendFactor as G;
+    use wgpu::BlendFactor as W;
+    match f {
+        G::Zero => W::Zero,
+        G::One => W::One,
+        G::SrcColor => W::Src,
+        G::InvSrcColor => W::OneMinusSrc,
+        G::DstColor => W::Dst,
+        G::InvDstColor => W::OneMinusDst,
+        G::SrcAlpha => W::SrcAlpha,
+        G::InvSrcAlpha => W::OneMinusSrcAlpha,
+        G::DstAlpha => W::DstAlpha,
+        G::InvDstAlpha => W::OneMinusDstAlpha,
+    }
+}
+
+fn map_blend(ops: &tev::PixelOps) -> (Option<wgpu::BlendState>, wgpu::ColorWrites) {
+    let mut mask = wgpu::ColorWrites::empty();
+    if ops.color_write {
+        mask |= wgpu::ColorWrites::COLOR;
+    }
+    if ops.alpha_write {
+        mask |= wgpu::ColorWrites::ALPHA;
+    }
+    let b = ops.blend;
+    // ponytail: logic ops aren't expressible in wgpu; they draw unblended.
+    let blend = if b.enabled && ops.logic_op.is_none() {
+        let comp = if b.subtract {
+            // GX subtract ignores the factors: dst - src.
+            wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::ReverseSubtract,
+            }
+        } else {
+            wgpu::BlendComponent {
+                src_factor: map_factor(b.src),
+                dst_factor: map_factor(b.dst),
+                operation: wgpu::BlendOperation::Add,
+            }
+        };
+        Some(wgpu::BlendState {
+            color: comp,
+            alpha: comp,
+        })
+    } else {
+        None
+    };
+    (blend, mask)
+}
+
+fn map_cull(ops: &tev::PixelOps) -> Option<wgpu::Face> {
+    // GX "cull all" still rasterises nothing but the pipeline can't express that;
+    // treat it as no culling (such draws are rare and usually depth-only).
+    match ops.cull {
+        tev::Cull::None | tev::Cull::All => None,
+        tev::Cull::Back => Some(wgpu::Face::Back),
+        tev::Cull::Front => Some(wgpu::Face::Front),
+    }
+}
+
+fn map_depth(ops: &tev::PixelOps) -> wgpu::DepthStencilState {
+    use tev::Compare as G;
+    use wgpu::CompareFunction as W;
+    let compare = match ops.depth_test {
+        None => W::Always,
+        Some(G::Never) => W::Never,
+        Some(G::Less) => W::Less,
+        Some(G::Equal) => W::Equal,
+        Some(G::LessEqual) => W::LessEqual,
+        Some(G::Greater) => W::Greater,
+        Some(G::NotEqual) => W::NotEqual,
+        Some(G::GreaterEqual) => W::GreaterEqual,
+        Some(G::Always) => W::Always,
+    };
+    // Debug switch: GCRECOMP_NODEPTH disables depth testing to isolate depth bugs.
+    let (compare, write) = if std::env::var("GCRECOMP_NODEPTH").is_ok() {
+        (W::Always, false)
+    } else {
+        (compare, ops.depth_write && ops.depth_test.is_some())
+    };
+    wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: write,
+        depth_compare: compare,
+        stencil: Default::default(),
+        bias: Default::default(),
+    }
+}
+
+/// View an f32 slice as bytes (native endian) for buffer upload.
+fn bytemuck_f32(f: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding or invalid bit patterns, and u8 has alignment 1.
+    unsafe { std::slice::from_raw_parts(f.as_ptr().cast(), std::mem::size_of_val(f)) }
+}

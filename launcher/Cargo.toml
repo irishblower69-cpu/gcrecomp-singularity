@@ -1,0 +1,20 @@
+[package]
+name = "launcher"
+version = "0.2.0"
+edition = "2021"
+description = "Launcher for any GameCube game built by GCRecomp Studio (resolution, 60 FPS, widescreen, graphics API, disc)"
+
+[[bin]]
+name = "GameLauncher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.33"
+rfd = "0.15"
+
+# Standalone workspace: eframe needs newer web-sys than the main workspace pins.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+strip = true

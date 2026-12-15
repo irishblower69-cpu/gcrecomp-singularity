@@ -1,0 +1,55 @@
+# GCRecomp Singularity: portable setup
+
+This repo holds the whole GCRecomp toolchain (recompiler, runtime, GX/AX, Studio GUI,
+launcher) in one folder. Nothing in it depends on where it sits or on whose PC it is.
+
+## Quick start (any Windows 10/11 PC)
+
+1. Copy or clone this folder anywhere, e.g. `git clone https://github.com/heai25/gcrecomp-singularity`.
+2. Open `dist\` and run `Start-GCRecompStudio.bat` (or `GCRecompStudio.exe`).
+3. In the studio, open **Dependencies** and click **Download all missing**. dtk, 7-Zip,
+   Rust, the JDK, Ghidra, the Ghidra GameCube Loader, Python, ninja, objdiff and Git all
+   go into `dist\tools\` next to the exe, on whatever PC it runs on. They need no admin
+   rights and install nothing system-wide. Tools the PC already has (on PATH or in their
+   usual place) are used as they are. `DEPENDENCIES.txt` is written next to the exe on
+   first launch.
+4. To build native `.exe` games you also need **Visual Studio Build Tools (C++)**. It
+   needs admin rights, so the Dependencies page downloads and opens Microsoft's
+   installer. Click Yes in that installer, then press Re-check.
+5. Import your own GameCube disc image (ISO/GCM/RVZ/...) in **Library**.
+
+The studio keeps everything beside its exe: `library\`, `projects\`, `tools\`,
+`studio.ini`. To keep the data somewhere else, set `GCSTUDIO_HOME` to that folder.
+
+`setup.ps1` checks the prerequisites and opens the studio. `setup.ps1 -Build` rebuilds
+every exe in `dist\` from source:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Build
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `dist\` | Portable studio: prebuilt exes, `SDL2.dll`, `library\GUNE5D` (symbols, splits, patches), `projects\GUNE5D-decomp\config` |
+| `gcrecomp-core`, `-runtime`, `-gx`, `-ax`, `-lua`, `-cli`, `-ui`, `-web` | Recompiler and runtime crates |
+| `game\` | Native game host (renderer, audio, input, netplay) |
+| `recompiled\` | Generated game code. Only a placeholder is committed. Run **Recompile** to regenerate it |
+| `studio\` | GCRecompStudio GUI (its own Cargo workspace) |
+| `launcher\` | Game launcher |
+| `GameCubeRecompiled\SDL2.*` | SDL2 import library and DLL, embedded into the studio build |
+
+## Not included (on purpose)
+
+- **Game data**: disc images, extracted `files\`/`sys\`, `orig\` and the generated
+  `recompiled\src\lib.rs` + `game_image.bin` all come from the copyrighted game.
+  Dump your own disc and import it.
+- **Downloaded tools** (`dist\tools\`): the studio downloads them again.
+- **Build output** (`target\`): it is rebuilt with cargo.
+
+## Game disc lookup (`game.exe`)
+
+The game looks for its disc in this order: the launcher's setting, then the
+`GCRECOMP_ISO` environment variable, then any `.iso`/`.gcm` next to `game.exe`,
+then `game.iso` in the working folder.

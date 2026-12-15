@@ -1,0 +1,8 @@
+[package]
+name = "gcrecomp-ax"
+version.workspace = true
+edition.workspace = true
+description = "High-level replacement for the GameCube AX DSP microcode (voice mixer)"
+
+[dependencies]
+log = { workspace = true }

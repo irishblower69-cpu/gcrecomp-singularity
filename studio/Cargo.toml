@@ -1,0 +1,30 @@
+[package]
+name = "gcrecomp-studio"
+version = "0.1.0"
+edition = "2021"
+description = "All-in-one GUI for decompiling and recompiling GameCube games (GCRecomp)"
+build = "build.rs"
+
+[[bin]]
+name = "GCRecompStudio"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.33"
+rfd = "0.15"
+gcrecomp-core = { path = "../gcrecomp-core" }
+log = "0.4"
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha1 = "0.10"
+serde_json = "1"
+
+[build-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Standalone workspace: eframe needs a newer web-sys than the main workspace pins.
+[workspace]
+
+[profile.release]
+opt-level = 3
+strip = true
