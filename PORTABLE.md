@@ -48,6 +48,10 @@ game with everything it needs to run (`game.exe`, `Launcher.exe`, `game.ini`, `i
 DLLs, the disc image, `saves\`, `textures\`). Copy that folder anywhere to play. The
 generated Rust and debug logs stay in `projects\<ID>-recompiled\`.
 
+Disc images in any format (ISO/GCM, NKit, RVZ, WIA, GCZ, CISO, WBFS, NFS, TGC) are read by
+the studio itself, with no Dolphin or decomp-toolkit needed:
+`GCRecompStudio.exe --cli disc extract <image> <folder>` or `--cli disc toiso <image> <out.iso>`.
+
 ## Layout
 
 | Path | What |

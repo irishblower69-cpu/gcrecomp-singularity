@@ -183,7 +183,7 @@ pub fn import_file(path: &Path) -> Result<(Vec<Sym>, &'static str), String> {
 pub struct Dol {
     data: Vec<u8>,
     /// (address, file offset, size) of the text sections.
-    text: Vec<(u32, u32, u32)>,
+    pub text: Vec<(u32, u32, u32)>,
 }
 
 impl Dol {
@@ -832,9 +832,15 @@ pub fn generate(ctx: &crate::jobs::Ctx, root: &Path, g: &Game, dec_out: &Path) -
         gaps.len()
     );
     ctx.log(&msg);
-    let (r, m) = run_signatures(root, g, false)?;
+    let (mut r, m) = run_signatures(root, g, false)?;
+    msg += &format!(" {m}");
+    if !crate::dolphinsym::databases(root).is_empty() {
+        let (d, dm) = crate::dolphinsym::run_match(root, g, false)?;
+        msg += &format!(" {dm}");
+        r.extend(d);
+    }
     let named = syms.iter().filter(|s| !is_generic(&s.name)).count() + r.len();
-    msg += &format!(" {m} Real names: {named} of {}.", syms.len());
+    msg += &format!(" Real names: {named} of {}.", syms.len());
     ctx.log(&msg);
     Ok(msg)
 }
@@ -929,6 +935,17 @@ pub fn cli(root: &Path, dec_out: &Path, games: &[Game], g: &Game, rest: &[&str])
             None => Err("give a .map, .csv or symbols.txt path".into()),
         },
         "learn" => run_learn(root, g).map(|m| (Vec::new(), m)),
+        "dolphin" => match rest.get(1).copied().unwrap_or("") {
+            "scan" => crate::dolphinsym::run_scan(g, dry).map(|m| (Vec::new(), m)),
+            "match" => crate::dolphinsym::run_match(root, g, dry),
+            "export" => crate::dolphinsym::run_export(g).map(|m| (Vec::new(), m)),
+            "get" => {
+                let c = crate::jobs::Ctx::default();
+                c.echo_stderr();
+                crate::dolphinsym::get_totaldb(&c, root).map(|m| (Vec::new(), m))
+            }
+            o => Err(format!("symbols dolphin {o}: scan [dry], match [dry], get, export")),
+        },
         "generate" => {
             let c = crate::jobs::Ctx::default();
             c.echo_stderr();

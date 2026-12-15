@@ -1,6 +1,9 @@
 //! GameCube disc images (GCM / .iso): header info and full extraction into the
 //! layout decomp-toolkit and Dolphin use (sys/ + files/). Compressed formats
-//! (RVZ, WIA, GCZ, CISO, WBFS, ...) go through decomp-toolkit.
+//! (RVZ, WIA, GCZ, CISO, WBFS, NFS, TGC, and NKit 2 in CISO/WBFS) are rebuilt
+//! into a plain ISO with the nod library, built in, then extracted the same
+//! way. NKit .iso files are GCM files with a normal file table and read as
+//! is. Neither Dolphin nor decomp-toolkit is needed.
 
 use crate::jobs::Ctx;
 use std::fs::{self, File};
@@ -13,6 +16,53 @@ const GCM_MAGIC: u32 = 0xC233_9F3D;
 pub const DISC_EXTS: &[&str] = &[
     "iso", "gcm", "rvz", "wia", "gcz", "ciso", "wbfs", "nfs", "tgc",
 ];
+
+/// Rebuild any disc image nod reads (RVZ, WIA, GCZ, CISO, WBFS, NFS, TGC,
+/// NKit) into a plain GameCube ISO at `dst`.
+pub fn to_iso(ctx: &Ctx, src: &Path, dst: &Path) -> Result<DiscInfo, String> {
+    let mut d = nod::Disc::new(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let size = d.disc_size();
+    let meta = d.meta();
+    ctx.log(format!(
+        "{}: {:?} ({:?}) -> ISO ({} MiB)",
+        file_name(src),
+        meta.format,
+        meta.compression,
+        size >> 20
+    ));
+    let tmp = dst.with_extension("iso.part");
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?);
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0u64;
+    while done < size {
+        let n = (size - done).min(buf.len() as u64) as usize;
+        d.read_exact(&mut buf[..n]).map_err(|e| format!("{}: read at {done:#x}: {e}", src.display()))?;
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        done += n as u64;
+        ctx.progress(done as f32 / size.max(1) as f32, "Rebuilding the disc as ISO");
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    let info = read_info(&tmp).ok_or("the rebuilt disc has no GameCube header (a Wii disc?)")?;
+    let _ = fs::remove_file(dst);
+    fs::rename(&tmp, dst).map_err(|e| e.to_string())?;
+    ctx.clear_progress();
+    Ok(info)
+}
+
+/// Extract any disc image (ISO, GCM, NKit, RVZ, WIA, GCZ, CISO, WBFS, NFS,
+/// TGC) into `out` (sys/ + files/), with no outside tool.
+pub fn extract_any(ctx: &Ctx, src: &Path, out: &Path, files: bool) -> Result<DiscInfo, String> {
+    if is_gcm(src) {
+        return extract_gcm(ctx, src, out, files);
+    }
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let iso = out.join(format!("_extract-{}.iso", std::process::id()));
+    let r = to_iso(ctx, src, &iso).and_then(|_| extract_gcm(ctx, &iso, out, files));
+    let _ = fs::remove_file(&iso);
+    let _ = fs::remove_file(iso.with_extension("iso.part"));
+    r
+}
 
 /// Archives a disc image often comes packed in.
 pub const ARCHIVE_EXTS: &[&str] = &["7z", "zip"];

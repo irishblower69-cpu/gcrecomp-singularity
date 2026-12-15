@@ -10,6 +10,7 @@ name = "GCRecompStudio"
 path = "src/main.rs"
 
 [dependencies]
+nod = "1.4"
 eframe = "0.33"
 rfd = "0.15"
 gcrecomp-core = { path = "../gcrecomp-core" }

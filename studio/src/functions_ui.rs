@@ -476,6 +476,33 @@ impl App {
                 });
             });
             ui.end_row();
+            ui.label(RichText::new("Dolphin").strong());
+            ui.vertical(|ui| {
+                let dbs = crate::dolphinsym::databases(&self.root);
+                ui.label(RichText::new(if dbs.is_empty() {
+                    "Dolphin's symbol tools, built in: its function finder, and its signature databases (.dsy / .csv / .mega in <studio>\\signatures; get Dolphin's own totaldb.dsy below). Export writes a .map and .dsy Dolphin's debugger loads.".to_string()
+                } else {
+                    format!("Signature files: {}", dbs.iter().map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().to_string()).collect::<Vec<_>>().join(", "))
+                }).color(DIM));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Find functions")).on_hover_text("Dolphin's Generate Symbols From > Address: bl targets, exception vectors and functions after each return; adds what symbols.txt is missing").clicked() {
+                        action = Some(("dscan", false));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Get Dolphin's database")).on_hover_text("Download totaldb.dsy from Dolphin's GitHub into <studio>\\signatures").clicked() {
+                        action = Some(("dget", false));
+                    }
+                    if ui.add_enabled(!busy && !dbs.is_empty(), egui::Button::new("Preview")).clicked() {
+                        action = Some(("dmatch", true));
+                    }
+                    if ui.add_enabled(!busy && !dbs.is_empty(), egui::Button::new(RichText::new("Name functions").strong().color(ACCENT))).clicked() {
+                        action = Some(("dmatch", false));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Export for Dolphin")).on_hover_text("Write <game>\\dolphin\\<ID>.map / .dsy / .csv").clicked() {
+                        action = Some(("dexport", true));
+                    }
+                });
+            });
+            ui.end_row();
             ui.label(RichText::new("From another game").strong());
             ui.vertical(|ui| {
                 ui.label(RichText::new("Another region / revision / demo of this game, or a game on the same engine, that has names.").color(DIM));
@@ -547,6 +574,10 @@ impl App {
                     "import" => symmatch::run_import(&g, file.as_deref().unwrap(), dry),
                     "learn" => symmatch::run_learn(&root, &g).map(|m| (Vec::new(), m)),
                     "generate" => symmatch::generate(c, &root, &g, &dec_out).map(|m| (Vec::new(), m)),
+                    "dscan" => crate::dolphinsym::run_scan(&g, false).map(|m| (Vec::new(), m)),
+                    "dget" => crate::dolphinsym::get_totaldb(c, &root).map(|m| (Vec::new(), m)),
+                    "dmatch" => crate::dolphinsym::run_match(&root, &g, dry),
+                    "dexport" => crate::dolphinsym::run_export(&g).map(|m| (Vec::new(), m)),
                     "coverage" => symmatch::coverage_text(&g).map(|m| (Vec::new(), m)),
                     _ => symmatch::undo(&g.dir.join("symbols.txt")).map(|b| (Vec::new(), format!("Restored symbols.txt from {}", b.display()))),
                 }?;

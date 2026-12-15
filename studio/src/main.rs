@@ -12,6 +12,7 @@
 
 mod debug;
 mod debug_ui;
+mod dolphinsym;
 mod dbgtools_ui;
 mod functions_ui;
 mod disc;
@@ -1300,6 +1301,18 @@ fn cli(args: &[String]) -> i32 {
         }
     };
     let r = match arg(0).as_str() {
+        // --cli disc extract <image> <folder> | disc toiso <image> <out.iso>:
+        // any disc format, built in (no Dolphin / decomp-toolkit).
+        "disc" => {
+            let (src, dst) = (PathBuf::from(arg(2)), PathBuf::from(arg(3)));
+            match arg(1).as_str() {
+                "extract" => disc::extract_any(&job, &src, &dst, !flag("nofiles"))
+                    .map(|i| format!("{} - {} extracted to {}", i.id, i.title, dst.display())),
+                "toiso" => disc::to_iso(&job, &src, &dst)
+                    .map(|i| format!("{} - {} written to {}", i.id, i.title, dst.display())),
+                o => Err(format!("disc {o}: extract <image> <folder> [nofiles] | toiso <image> <out.iso>")),
+            }
+        }
         "import" => library::import(
             &job,
             &root,

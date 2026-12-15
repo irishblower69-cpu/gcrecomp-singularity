@@ -581,8 +581,35 @@ pub fn import_game(
         };
         game = from_info(info, dir);
         game.disc = Some(disc_path);
+    } else if let Some((info, iso)) = {
+        // Compressed formats: rebuilt into an ISO with nod (built in).
+        let iso = lib.join(format!("_import-{}.iso", std::process::id()));
+        match disc::to_iso(ctx, src, &iso) {
+            Ok(info) => Some((info, iso)),
+            Err(e) => {
+                let _ = fs::remove_file(&iso);
+                ctx.log(format!("Built-in disc reader: {e}; trying decomp-toolkit"));
+                None
+            }
+        }
+    } {
+        let dir = lib.join(&info.id);
+        ctx.log(format!("{} - {} -> {}", info.id, info.title, dir.display()));
+        disc::extract_gcm(ctx, &iso, &dir, opts.extract_files)?;
+        let disc_path = if opts.copy_disc {
+            let dst = dir.join("disc.iso");
+            fs::rename(&iso, &dst)
+                .or_else(|_| fs::copy(&iso, &dst).map(|_| ()).and_then(|_| fs::remove_file(&iso)))
+                .map_err(|e| e.to_string())?;
+            dst
+        } else {
+            let _ = fs::remove_file(&iso);
+            src.to_path_buf()
+        };
+        game = from_info(info, dir);
+        game.disc = Some(disc_path);
     } else {
-        // Compressed formats: decomp-toolkit reads them all.
+        // Fallback: decomp-toolkit reads them all too.
         let dtk = tools::find(root, "dtk")
             .ok_or("This disc format needs decomp-toolkit. Install it on the Dependencies page.")?;
         let tmp = lib.join("_import");

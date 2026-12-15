@@ -161,6 +161,10 @@ same names. A backup is kept, and `symbols undo` restores it.
 | `debug <ID> symbols match [dry]` | fingerprint every function and match it against the built-in SDK signatures plus `<studio>\signatures\*.sig`, then spread names along the call graph |
 | `debug <ID> symbols match from=<ID2> [dry]` | the same against another library game with names (another region, revision or demo, or a game on the same engine) |
 | `debug <ID> symbols import <file> [dry]` | names by address from a CodeWarrior/Dolphin `.map`, a Ghidra/IDA function CSV, or a decomp-toolkit `symbols.txt` for this exact DOL |
+| `debug <ID> symbols dolphin scan [dry]` | Dolphin's function finder (Generate Symbols From > Address): `bl` targets, exception vectors, functions chained after each return; adds what `symbols.txt` lacks |
+| `debug <ID> symbols dolphin get` | download Dolphin's signature database `totaldb.dsy` into `<studio>\signatures` |
+| `debug <ID> symbols dolphin match [dry]` | name functions from Dolphin signature files in `<studio>\signatures` (`.dsy`, `.csv`, `.mega`), and report how often they agree with names the game already has |
+| `debug <ID> symbols dolphin export` | write `<game>\dolphin\<ID>.map` (Symbols > Load Other Map File) plus `.dsy`/`.csv` (Apply Signature File) so Dolphin's debugger shows the same names |
 | `debug <ID> symbols learn` | save this game's named functions as `<studio>\signatures\<ID>.sig` |
 | `debug <ID> symbols undo` | put `symbols.txt` back as it was before the last match or import |
 
@@ -181,6 +185,11 @@ Imported names are cleaned into identifiers, so `cPlayer::PostPhysicsUpdate(void
 `cPlayer__PostPhysicsUpdate`. decomp-toolkit always finds every function boundary. Real names
 for all of them need a map, a decomp project or a named copy of the game; signatures only cover
 library code.
+
+- **Dolphin signatures:** Dolphin's own checksum, which keeps only opcodes. It agrees with
+  Dolphin's `totaldb.dsy` on 92% of Mario Party 7's named functions. Short functions collide,
+  so a name is only taken when the size matches, the function has 16+ instructions and the
+  checksum is unique in the game. Dolphin itself renames on any hit.
 
 Recompile after naming.
 
