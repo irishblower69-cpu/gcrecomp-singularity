@@ -69,7 +69,11 @@ pub const COMMANDS: &[Cmd] = &[
     c("Symbols", "debug <ID> symbols dolphin scan [dry]", "Dolphin's function finder; adds functions symbols.txt lacks."),
     c("Symbols", "debug <ID> symbols dolphin get", "Download Dolphin's signature database totaldb.dsy into signatures\\."),
     c("Symbols", "debug <ID> symbols dolphin match [dry]", "Name functions from Dolphin .dsy/.csv/.mega files in signatures\\."),
+    c("Symbols", "debug <ID> symbols dolphin recheck [dry]", "Remove untrusted signature names (other games' C++ code on short or common functions, Wii names in a GameCube game) and clean names written whole. Also runs before `dolphin match`."),
     c("Symbols", "debug <ID> symbols dolphin export", "Write <game>\\dolphin\\<ID>.map/.dsy/.csv for Dolphin's debugger."),
+    c("Symbols", "debug <ID> rels scan", "List the game's REL modules (placed as the recompiler places them) and how many functions have names."),
+    c("Symbols", "debug <ID> rels match [dry] [nodol] [noshared]", "Name REL functions from main.dol (masked code + agreeing calls) and give identical functions in 2+ modules one shared name; writes <game>\\rels\\<module>.txt and matches.csv."),
+    c("Symbols", "debug <ID> rels undo", "Put the module names back as before the last match."),
 ];
 
 /// `--cli help`: the list as text.

@@ -872,12 +872,52 @@ pub fn coverage(dol: &Dol, syms: &[Sym]) -> (u64, u64, Vec<(u32, u32)>) {
     (covered.min(code), code, gaps)
 }
 
+/// Labels and objects symbols.txt puts in code sections (`.init`/`.text`):
+/// (address, size; 0 = up to the next symbol). decomp-toolkit marks tables
+/// there this way, e.g. the TRK exception vectors (copied to 0x80000000
+/// before they run) and `_rom_copy_info`.
+fn code_data_symbols(text: &str) -> Vec<(u32, u32)> {
+    let mut v = Vec::new();
+    for l in text.lines() {
+        let Some((_, rest)) = l.split_once(" = ") else { continue };
+        if !(rest.starts_with(".init:") || rest.starts_with(".text:")) || rest.contains("type:function") {
+            continue;
+        }
+        let Some(addr) = rest.split_once(':').and_then(|(_, r)| r.split(';').next()).and_then(hex) else { continue };
+        let size = rest.split_whitespace().find_map(|w| w.strip_prefix("size:")).and_then(hex).unwrap_or(0);
+        v.push((addr, size));
+    }
+    v.sort();
+    v
+}
+
+/// Gaps with the data symbols taken out: a gap stops where data starts, and
+/// data at its start is skipped (all of it for a label, which has no size).
+fn without_data(gaps: Vec<(u32, u32)>, data: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for (mut s, e) in gaps {
+        while s < e {
+            match data.iter().find(|d| d.0 <= s && (d.1 == 0 && d.0 == s || s < d.0 + d.1)) {
+                Some(&(_, 0)) => break,
+                Some(&(a, sz)) => s = (a + sz + 3) & !3,
+                None => {
+                    let stop = data.iter().find(|d| d.0 > s && d.0 < e).map_or(e, |d| d.0);
+                    out.push((s, stop));
+                    s = stop;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Add a `fn_<addr>` function for every piece of code no symbol covers.
 /// Trailing zero words of a gap (padding) are left out. Returns how many.
 pub fn fill_gaps(dol: &Dol, symbols: &Path) -> Result<usize, String> {
     let text = fs::read_to_string(symbols).map_err(|e| format!("{}: {e}", symbols.display()))?;
     let syms = parse_symbols_txt(&text);
     let (_, _, gaps) = coverage(dol, &syms);
+    let gaps = without_data(gaps, &code_data_symbols(&text));
     let init = dol.text.first().map(|t| (t.0, t.0 + t.2));
     let mut add = String::new();
     let mut n = 0;
@@ -1095,6 +1135,20 @@ pub fn cli(root: &Path, dec_out: &Path, games: &[Game], g: &Game, rest: &[&str])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gaps_skip_data_in_code_sections() {
+        let text = "gTRKInterruptVectorTable = .init:0x800035E4; // type:label scope:global\n\
+                    _rom_copy_info = .init:0x8000561C; // type:object size:0x84 scope:global\n\
+                    f = .init:0x80005700; // type:function size:0x10\n";
+        let data = code_data_symbols(text);
+        assert_eq!(data, vec![(0x800035E4, 0), (0x8000561C, 0x84)]);
+        // A gap starting at a label is data; an object is skipped, code after it stays.
+        let g = without_data(vec![(0x800035E4, 0x80005518), (0x8000561C, 0x800056C0), (0x80005000, 0x80005100)], &data);
+        assert_eq!(g, vec![(0x800056A0, 0x800056C0), (0x80005000, 0x80005100)]);
+        // Code running into data stops there.
+        assert_eq!(without_data(vec![(0x80005600, 0x80005700)], &data), vec![(0x80005600, 0x8000561C), (0x800056A0, 0x80005700)]);
+    }
 
     #[test]
     fn parses_formats() {

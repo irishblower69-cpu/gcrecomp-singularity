@@ -938,16 +938,28 @@ impl GxRenderer {
             .max(16)
             .next_multiple_of(16);
         let stride = ubo_size.next_multiple_of(align);
-        let mut ubo = vec![0u8; stride * frame.draws.len().max(1)];
+        // A frame built from bad FIFO data can hold millions of draws or
+        // vertices: more than one GPU buffer can hold (wgpu panics). Keep what
+        // fits and drop the rest of the frame.
+        let max_buf = self.device.limits().max_buffer_size.min(usize::MAX as u64) as usize;
+        let n_draws = frame.draws.len().min((max_buf / stride).max(1));
+        let max_floats = max_buf / 4;
+        let mut dropped_verts = 0usize;
+        let mut ubo = vec![0u8; stride * n_draws.max(1)];
         let mut floats: Vec<f32> = Vec::new();
-        let mut prepared = Vec::with_capacity(frame.draws.len());
-        for (i, d) in frame.draws.iter().enumerate() {
+        let mut prepared = Vec::with_capacity(n_draws);
+        for (i, d) in frame.draws.iter().take(n_draws).enumerate() {
             let pipeline = self.pipeline(d);
             ubo[i * stride..i * stride + d.uniforms.len()].copy_from_slice(&d.uniforms);
             let textures = self.texture_group(d);
             let first = (floats.len() / VERTEX_FLOATS) as u32;
-            floats.reserve(d.vertices.len() * VERTEX_FLOATS);
-            for v in &d.vertices {
+            let fits = floats.len() + d.vertices.len() * VERTEX_FLOATS <= max_floats;
+            if !fits {
+                dropped_verts += d.vertices.len();
+            }
+            let verts: &[_] = if fits { &d.vertices } else { &[] };
+            floats.reserve(verts.len() * VERTEX_FLOATS);
+            for v in verts {
                 floats.extend_from_slice(&v.clip);
                 floats.extend_from_slice(&v.color[0]);
                 floats.extend_from_slice(&v.color[1]);
@@ -960,10 +972,17 @@ impl GxRenderer {
                 uniform_offset: (i * stride) as u32,
                 textures,
                 first,
-                count: d.vertices.len() as u32,
+                count: verts.len() as u32,
                 viewport: d.viewport,
                 scissor: d.scissor,
             });
+        }
+        if n_draws < frame.draws.len() || dropped_verts > 0 {
+            log::warn!(
+                "[gx] frame too big for the GPU ({} draws, {} vertices dropped): bad FIFO data?",
+                frame.draws.len() - n_draws,
+                dropped_verts
+            );
         }
         let ubuf = self.create_buffer(&ubo, wgpu::BufferUsages::UNIFORM);
         let uniforms = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

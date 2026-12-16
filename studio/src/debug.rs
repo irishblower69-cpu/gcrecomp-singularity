@@ -227,6 +227,7 @@ fn hint(kind: &str) -> &'static str {
         "no-symbols" => "Decompile with decomp-toolkit (or import a decomp project) so functions get real names and the runtime can replace SDK functions.",
         "no-game-exe" => "Recompile with 'Build native executable' to run the game from here.",
         "stub" => "The recompiler couldn't translate this function. Check its assembly for unsupported instructions; fix the decoder/codegen in gcrecomp-core and recompile.",
+        "not-code" => "decomp-toolkit split a table of branch words into 4-byte functions. Nothing calls them (main.dol or the REL modules) and they branch into data, so they're left out of the counts.",
         "not-in-code" => "symbols.txt has this function but the recompiler never emitted it. Check that it lies in a code section and that splits.txt covers it.",
         "data-in-code" => "Words in this function don't decode as instructions. Usually data (jump tables, literal pools) inside .text; if the game runs into them, the function's bounds are wrong.",
         "sdk-gap" => "This SDK function runs as recompiled game code instead of a runtime replacement. Fine unless it touches hardware the runtime doesn't emulate.",
@@ -258,6 +259,27 @@ pub struct Analysis {
     pub run: Option<RunReport>,
     /// Section of each loaded symbol name, for HLE status.
     pub has_symbols: bool,
+    /// symbols.txt "functions" left out because they aren't code: one `b`
+    /// into a data section, never emitted by the recompiler.
+    pub dead_stubs: Vec<u32>,
+    /// Addresses the dispatcher (`0x800XXXXXu32 => ...`) handles, found once.
+    dispatch: std::sync::OnceLock<HashSet<u32>>,
+}
+
+/// A one-instruction "function" whose only instruction is `b` into a
+/// section that isn't code (decomp-toolkit splits tables of such words into
+/// 4-byte functions; nothing calls them and they can't run).
+fn dead_stub(dol: &crate::symmatch::Dol, f: &Func) -> bool {
+    if f.status != Status::Missing || f.size > 4 {
+        return false;
+    }
+    let Some(w) = dol.word(f.addr) else { return false };
+    if w >> 26 != 18 || w & 3 != 0 {
+        return false;
+    }
+    let off = ((w & 0x03FF_FFFC) as i32) << 6 >> 6;
+    let t = f.addr.wrapping_add(off as u32);
+    dol.word(t).is_none()
 }
 
 /// One game run's log, sorted.
@@ -458,6 +480,16 @@ impl Analysis {
             }
         }
         let mut funcs: Vec<Func> = map.into_values().collect();
+        let mut dead_stubs = Vec::new();
+        if let Ok(dol) = crate::symmatch::Dol::load(&paths.dol) {
+            funcs.retain(|f| {
+                let dead = dead_stub(&dol, f);
+                if dead {
+                    dead_stubs.push(f.addr);
+                }
+                !dead
+            });
+        }
         // Sizes for functions symbols.txt didn't size: up to the next one.
         for i in 0..funcs.len() {
             if funcs[i].size == 0 {
@@ -475,6 +507,8 @@ impl Analysis {
             }
         }
         let mut a = Analysis {
+            dead_stubs,
+            dispatch: Default::default(),
             has_symbols: !syms.is_empty(),
             paths,
             funcs,
@@ -515,6 +549,18 @@ impl Analysis {
                 "no-game-exe",
                 None,
                 format!("No native build at {}", self.paths.game_exe.display()),
+            ));
+        }
+        if !self.dead_stubs.is_empty() {
+            v.push(s(
+                Severity::Info,
+                "not-code",
+                None,
+                format!(
+                    "{} symbols.txt functions left out: each is one branch into data, never called (e.g. 0x{:08X})",
+                    self.dead_stubs.len(),
+                    self.dead_stubs[0]
+                ),
             ));
         }
         for f in &self.funcs {
@@ -1447,7 +1493,7 @@ impl Analysis {
             Status::NotBuilt => push("FAIL", "the game hasn't been recompiled yet".into()),
         }
         if f.span.is_some() {
-            if self.lib.contains(&format!("0x{:08X}u32 => ", f.addr)) {
+            if self.dispatched(f.addr) {
                 push("PASS", "reachable through the dispatcher (indirect calls work)".into());
             } else {
                 push("WARN", "not in the dispatcher: calls through a function pointer will be reported as missing".into());
@@ -1513,8 +1559,16 @@ impl Analysis {
         if f.illegal > 0 {
             push("WARN", format!("the Rust marks {} word(s) as illegal instructions", f.illegal));
         }
-        // 3. Bounds: the last instruction should leave the function.
-        if let Some(&last) = words.last() {
+        // 3. Bounds: the last instruction should leave the function. Zero and
+        // nop words at the end are alignment padding (exception vectors are
+        // padded to 0x100 bytes), not the last instruction.
+        let pad = words.iter().rev().take_while(|w| **w == 0 || **w == 0x6000_0000).count();
+        let body = &words[..words.len() - pad];
+        let vector = f.name.contains("Vector") || (f.addr >= 0x8000_3500 && f.addr < 0x8000_5600 && f.section.contains("init"));
+        if body.is_empty() && !words.is_empty() {
+            push("WARN", format!("only padding (zero/nop words): {} bytes", f.size));
+        }
+        if let Some(&last) = body.last() {
             let ends = last == 0x4E80_0020 // blr
                 || last == 0x4E80_0420 // bctr
                 || last == 0x4C00_0064 // rfi
@@ -1525,6 +1579,8 @@ impl Analysis {
                 push("PASS", "ends with a return/branch (bounds look right)".into());
             } else if chained {
                 push("INFO", "register save/restore helper: these fall through into each other on purpose".into());
+            } else if vector {
+                push("INFO", "exception vector code: the OS copies it to low memory and runs it there, so it may run into the next vector".into());
             } else {
                 push("WARN", format!("last instruction 0x{last:08X} doesn't return or branch: the size ({} bytes) may be too small, or the function falls through into the next one", f.size));
             }
@@ -1752,6 +1808,22 @@ fn name_group(name: &str) -> String {
 }
 
 impl Analysis {
+    /// Whether the dispatcher has an arm for `addr` (indirect calls reach it).
+    pub fn dispatched(&self, addr: u32) -> bool {
+        self.dispatch
+            .get_or_init(|| {
+                let mut set = HashSet::new();
+                for (i, _) in self.lib.match_indices("u32 => ") {
+                    let Some(h) = i.checked_sub(10).and_then(|s| self.lib.get(s..i)) else { continue };
+                    if let Some(v) = h.strip_prefix("0x").and_then(|x| u32::from_str_radix(x, 16).ok()) {
+                        set.insert(v);
+                    }
+                }
+                set
+            })
+            .contains(&addr)
+    }
+
     fn image(&self) -> Result<Arc<(u32, Vec<u8>)>, String> {
         let mut g = IMAGE.lock().unwrap();
         if let Some((p, img)) = g.as_ref() {
