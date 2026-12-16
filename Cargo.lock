@@ -1717,7 +1717,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "which 5.0.0",
  "zstd 0.13.3",
 ]
@@ -1743,7 +1743,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "zip",
  "zstd 0.13.3",
 ]
