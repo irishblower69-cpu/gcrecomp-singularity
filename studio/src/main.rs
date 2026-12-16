@@ -20,6 +20,7 @@ mod disc;
 mod gcdata;
 mod jobs;
 mod library;
+mod nwii;
 mod ops;
 mod programs;
 mod source;
@@ -137,6 +138,10 @@ struct App {
     rec_switch_names: String,
     rec_build: bool,
     rec_disc: bool,
+    /// Recompiler on the Recompile page.
+    rec_engine: nwii::Engine,
+    /// NWiiRecomp: build the exported CMake project.
+    nwii_build: bool,
     player: ops::PlayerConfig,
     deps: Vec<Option<PathBuf>>,
     last_output: Option<PathBuf>,
@@ -222,6 +227,8 @@ impl App {
             rec_switch_names: String::new(),
             rec_build: false,
             rec_disc: true,
+            rec_engine: nwii::Engine::default(),
+            nwii_build: true,
             player: ops::PlayerConfig::default(),
             last_output: None,
             dbg: DebugState {
@@ -822,6 +829,20 @@ exts.extend(disc::ARCHIVE_EXTS);
             self.select_rec_game(&id);
         }
         ui.horizontal(|ui| {
+            ui.label("Recompiler");
+            egui::ComboBox::from_id_salt("rec_engine")
+                .selected_text(self.rec_engine.label())
+                .width(300.0)
+                .show_ui(ui, |ui| {
+                    for e in [nwii::Engine::GcRecomp, nwii::Engine::NWiiRecomp] {
+                        ui.selectable_value(&mut self.rec_engine, e, e.label());
+                    }
+                });
+        });
+        if self.rec_engine == nwii::Engine::NWiiRecomp {
+            return self.page_recompile_nwii(ui);
+        }
+        ui.horizontal(|ui| {
             ui.label("Symbols");
             ui.add(
                 egui::TextEdit::singleline(&mut self.rec_symbols)
@@ -977,6 +998,86 @@ exts.extend(disc::ARCHIVE_EXTS);
                 }
             });
         }
+    }
+
+    /// The Recompile page with NWiiRecomp picked (see nwii.rs).
+    fn page_recompile_nwii(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.label(RichText::new("NWiiRecomp translates the DOL into C++ and exports a CMake project with its own HLE runtime (SDL2 + OpenGL). It is a separate project; the studio downloads and builds it into the tools folder.").small().color(DIM));
+        ui.label(RichText::new(nwii::CREDIT).small().color(DIM));
+        let ready = nwii::recompiler(&self.root);
+        ui.horizontal(|ui| {
+            match &ready {
+                Some(p) => {
+                    ui.label(RichText::new("ready").small().color(OK));
+                    ui.label(RichText::new(p.display().to_string()).small().color(DIM));
+                }
+                None => {
+                    ui.label(RichText::new("not set up").small().color(BAD));
+                }
+            }
+            let label = if ready.is_some() { "Rebuild NWiiRecomp" } else { "Set up NWiiRecomp (~200 MB download)" };
+            if ui
+                .button(label)
+                .on_hover_text("git clone github.com/BlackLineInteractive/NWiiRecomp into tools\\nwiirecomp, then build it with Visual Studio (CMake downloads SDL2, tomlplusplus and glad once)")
+                .clicked()
+            {
+                let root = self.root.clone();
+                self.start(&ctx, "Set up NWiiRecomp", move |c| nwii::setup(c, &root));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Symbols");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.rec_symbols)
+                    .hint_text("symbols.txt (optional; converted to NWiiRecomp's CSV)")
+                    .desired_width(330.0),
+            );
+            if ui.button("Browse...").clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("symbols", &["txt"])
+                    .pick_file_safe()
+                {
+                    self.rec_symbols = p.display().to_string();
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.strong("Output");
+        if Self::folder_row(ui, "Folder", &mut self.settings.rec_out) {
+            self.settings.save(&self.root);
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.nwii_build, "Build the exported C++ project (CMake + MSVC)");
+            self.need(ui, &["msvc"]);
+        });
+        ui.add_space(8.0);
+        let run = ui.add_enabled(
+            ready.is_some(),
+            egui::Button::new(RichText::new("Recompile").size(18.0).strong()).min_size(egui::vec2(180.0, 36.0)),
+        );
+        if run.clicked() {
+            match self.input_of(&self.rec) {
+                Ok(input) => {
+                    let sym = PathBuf::from(self.rec_symbols.trim());
+                    let symbols = if self.rec_symbols.trim().is_empty() {
+                        None
+                    } else if sym.is_file() {
+                        Some(sym)
+                    } else {
+                        return self.error("The symbols file doesn't exist.");
+                    };
+                    let out = PathBuf::from(self.settings.rec_out.trim());
+                    self.last_output = Some(nwii::out_dir(&out, &input.id));
+                    let (root, build) = (self.root.clone(), self.nwii_build);
+                    self.start(&ctx, &format!("NWiiRecomp {}", input.id), move |c| {
+                        nwii::recompile(c, &root, &input, &out, symbols.as_deref(), build)
+                    });
+                }
+                Err(e) => self.error(&e),
+            }
+        }
+        self.output_link(ui, "-nwiirecomp");
     }
 
     // -------------------------------------------------------- Dependencies --
@@ -1414,6 +1515,12 @@ fn cli(args: &[String]) -> i32 {
                 package_disc: g.and_then(|g| g.disc).filter(|_| flag("disc")),
             };
             ops::recompile(&job, &root, &i, Path::new(&arg(2)), &o)
+        }),
+        // --cli nwiirecomp <ID|dol> <out> [build] | --cli nwiirecomp setup
+        "nwiirecomp" if arg(1) == "setup" => nwii::setup(&job, &root),
+        "nwiirecomp" => input(&arg(1)).and_then(|i| {
+            let sym = i.symbols.clone();
+            nwii::recompile(&job, &root, &i, Path::new(&arg(2)), sym.as_deref(), flag("build"))
         }),
         // --cli report <ID|dol> <out>: SDK report of an existing recompile.
         "report" => input(&arg(1)).and_then(|i| {
