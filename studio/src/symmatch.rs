@@ -684,6 +684,8 @@ pub fn auto_fetch(
         let r = crate::dolphinsym::match_dbs(&dol, &syms, &dbs, dol.is_wii());
         add(&mut all, &mut taken, r, "Dolphin's signature database".into());
     }
+    // Names the re-check would take away again are left out.
+    crate::dolphinsym::drop_untrusted(root, &dol, &syms, &mut all);
     // Never give two functions the same new name.
     let mut used: HashSet<String> = syms.iter().map(|s| s.name.clone()).collect();
     all.retain(|r| used.insert(clean(&r.new)));
@@ -743,15 +745,17 @@ fn summary(renames: &[Rename]) -> String {
 pub fn run_signatures(root: &Path, g: &Game, dry: bool) -> Result<(Vec<Rename>, String), String> {
     let (dol, syms, path) = game_syms(g)?;
     let (sigs, from) = all_signatures(root);
-    let r = match_signatures(&dol, &syms, &sigs);
+    let mut r = match_signatures(&dol, &syms, &sigs);
+    let dropped = crate::dolphinsym::drop_untrusted(root, &dol, &syms, &mut r);
     let before = syms.iter().filter(|s| !is_generic(&s.name)).count();
     let mut msg = format!(
-        "{}: {} functions, {before} named before. Signatures: {}. Matched {} ({}).",
+        "{}: {} functions, {before} named before. Signatures: {}. Matched {} ({}).{}",
         g.id,
         syms.len(),
         from.join(", "),
         r.len(),
-        summary(&r)
+        summary(&r),
+        if dropped > 0 { format!(" {dropped} untrusted names left out (Wii names, or other games' code on short functions).") } else { String::new() }
     );
     if !dry && !r.is_empty() {
         let bak = apply(&path, &r)?;
@@ -812,8 +816,11 @@ pub fn run_import(g: &Game, file: &Path, dry: bool) -> Result<(Vec<Rename>, Stri
 
 /// Learn this game's named functions into `<studio>\signatures\<ID>.sig`.
 pub fn run_learn(root: &Path, g: &Game) -> Result<String, String> {
-    let (dol, syms, _) = game_syms(g)?;
-    let sigs = learn(&dol, &syms, |_| true);
+    let (dol, syms, path) = game_syms(g)?;
+    // Untrusted names (see dolphinsym::recheck) are not learned, so they
+    // can't spread to other games or come back here.
+    let bad = crate::dolphinsym::untrusted_addrs(root, &dol, &syms, &path);
+    let sigs = learn(&dol, &syms, |s| !bad.contains(&s.addr));
     let dir = root.join("signatures");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let p = dir.join(format!("{}.sig", g.id));

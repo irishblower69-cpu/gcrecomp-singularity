@@ -433,7 +433,8 @@ pub fn run(root: &Path, g: &crate::library::Game, games: &[crate::library::Game]
     let syms = parse_symbols_txt(&text);
     let dol = Dol::load(&g.dol())?;
     let References { sigs, from, strict } = references(root, g, games, true);
-    let r = match_accurate(&dol, &syms, &sigs, &strict);
+    let mut r = match_accurate(&dol, &syms, &sigs, &strict);
+    crate::dolphinsym::drop_untrusted(root, &dol, &syms, &mut r);
     let high = r.iter().filter(|x| x.how.starts_with("high")).count();
     let before = syms.iter().filter(|s| !is_generic(&s.name)).count();
     let mut msg = format!(

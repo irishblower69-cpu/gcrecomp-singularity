@@ -462,6 +462,37 @@ pub fn recheck(dol: &Dol, syms: &[Sym], dbs: &[(PathBuf, Db)], keep: &HashSet<(u
     out
 }
 
+/// Drop proposed renames that `recheck` would take away again (a Wii name in
+/// a GameCube game, another game's C++ name on a function too short or too
+/// common to trust), whatever matcher proposed them: learned `.sig` files
+/// can carry such names from an earlier, looser run. Returns how many.
+pub fn drop_untrusted(root: &Path, dol: &Dol, syms: &[Sym], r: &mut Vec<Rename>) -> usize {
+    let dbs = databases(root);
+    let by: HashMap<u32, &str> = r.iter().map(|x| (x.addr, x.new.as_str())).collect();
+    let after: Vec<Sym> = syms
+        .iter()
+        .map(|s| match by.get(&s.addr) {
+            Some(n) => Sym { name: crate::symmatch::clean(n), ..s.clone() },
+            None => s.clone(),
+        })
+        .collect();
+    let bad: HashSet<u32> = recheck(dol, &after, &dbs, &HashSet::new())
+        .into_iter()
+        .filter(|x| by.contains_key(&x.addr) && is_generic(&x.new))
+        .map(|x| x.addr)
+        .collect();
+    let n = r.len();
+    r.retain(|x| !bad.contains(&x.addr));
+    n - r.len()
+}
+
+/// Addresses whose current names `recheck` would remove (for Learn: such
+/// names must not go into a .sig and spread).
+pub fn untrusted_addrs(root: &Path, dol: &Dol, syms: &[Sym], symbols_path: &Path) -> HashSet<u32> {
+    let keep = first_names(symbols_path);
+    recheck(dol, syms, &databases(root), &keep).into_iter().filter(|x| is_generic(&x.new)).map(|x| x.addr).collect()
+}
+
 /// The game's first symbols.txt (its oldest backup), whose names came from
 /// decomp-toolkit or a real map rather than from matching.
 fn first_names(path: &Path) -> HashSet<(u32, String)> {
