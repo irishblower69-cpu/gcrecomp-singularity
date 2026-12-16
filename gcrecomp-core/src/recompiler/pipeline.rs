@@ -315,6 +315,10 @@ impl RecompilationPipeline {
         );
 
         rust_code = Self::link_direct_calls(&rust_code, &Self::function_names(&ghidra_analysis, &codegen));
+        rust_code = Self::add_longjmp_unwinding(
+            &rust_code,
+            &Self::setjmp_names(&ghidra_analysis, &codegen, dol_file),
+        );
 
         // Add function dispatcher at the end
         rust_code.push_str("\n/// Function dispatcher - calls recompiled functions by address\n");
@@ -602,6 +606,12 @@ impl RecompilationPipeline {
         }
 
         rust_code = Self::link_direct_calls(&rust_code, &Self::function_names(&ghidra_analysis, &codegen));
+        if let Some(dol) = ctx.dol_file.as_ref() {
+            rust_code = Self::add_longjmp_unwinding(
+                &rust_code,
+                &Self::setjmp_names(&ghidra_analysis, &codegen, dol),
+            );
+        }
 
         // Function dispatcher
         rust_code.push_str("\npub fn call_function_by_address(\n    address: u32,\n    ctx: &mut CpuContext,\n    memory: &mut MemoryManager,\n) -> Result<Option<u32>> {\n    match address {\n");
@@ -1109,6 +1119,120 @@ impl RecompilationPipeline {
         out
     }
 
+    /// Rust names of the functions that are the C runtime's `setjmp` (found by
+    /// their code, so names and symbols don't matter).
+    fn setjmp_names(
+        analysis: &GhidraAnalysis,
+        codegen: &crate::recompiler::codegen::CodeGenerator,
+        dol: &DolFile,
+    ) -> std::collections::HashSet<String> {
+        use crate::runtime::jmp::{kind, Kind};
+        let words = |a: u32| -> Vec<u32> {
+            (0..5u32)
+                .filter_map(|i| {
+                    let a = a.wrapping_add(i * 4);
+                    dol.text_sections.iter().find_map(|s| {
+                        let off = a.checked_sub(s.address)? as usize;
+                        let b = s.data.get(off..off + 4)?;
+                        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                    })
+                })
+                .collect()
+        };
+        let names = Self::function_names(analysis, codegen);
+        let mut out = std::collections::HashSet::new();
+        for f in &analysis.functions {
+            match kind(&words(f.address)) {
+                Some(Kind::SetJmp) => {
+                    log::info!("setjmp at 0x{:08X}: longjmp back to it resumes the caller", f.address);
+                    out.extend(names.get(&f.address).cloned());
+                }
+                Some(Kind::LongJmp) => log::info!("longjmp at 0x{:08X}", f.address),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// `longjmp` support (see `runtime::jmp`): after every call, return at once
+    /// while a longjmp unwinds; a function that called `setjmp` stops the unwind
+    /// when it is the target and carries on after that `setjmp` call.
+    /// Nothing changes in a game without setjmp.
+    fn add_longjmp_unwinding(code: &str, setjmps: &std::collections::HashSet<String>) -> String {
+        if setjmps.is_empty() {
+            return code.to_string();
+        }
+        const RET: &str = "return Ok(Some(ctx.gpr[3]));";
+        // Per function: (return address of a setjmp call, block after it).
+        let mut sites: std::collections::HashMap<String, Vec<(u32, String)>> = Default::default();
+        let mut cur = String::new();
+        for line in code.lines() {
+            if let Some(name) = line.strip_prefix("pub fn ").and_then(|r| r.split('(').next()) {
+                cur = name.to_string();
+            }
+            for sj in setjmps {
+                let call = format!("u32; let _ = {sj}(ctx, memory);");
+                let Some(i) = line.find(&call) else { continue };
+                let Some(lr) = line[..i].rfind("ctx.lr = 0x").map(|j| &line[j + 11..i]) else {
+                    continue;
+                };
+                let after = &line[i + call.len()..];
+                let blk = after.find("__blk = ").and_then(|j| {
+                    let r = &after[j + 8..];
+                    r.find(';').map(|e| r[..e].to_string())
+                });
+                if let (Ok(ret), Some(blk)) = (u32::from_str_radix(lr, 16), blk) {
+                    sites.entry(cur.clone()).or_default().push((ret, blk));
+                }
+            }
+        }
+        let mut out = String::with_capacity(code.len() + code.len() / 4);
+        let mut check = String::new();
+        let mut in_fn = false;
+        for line in code.split_inclusive('\n') {
+            if let Some(name) = line.strip_prefix("pub fn ").and_then(|r| r.split('(').next()) {
+                in_fn = line.contains("-> Result<Option<u32>>") && name != "call_function_by_address";
+                check = match sites.get(name) {
+                    Some(s) => {
+                        let arms: String = s
+                            .iter()
+                            .map(|(ret, blk)| {
+                                format!(
+                                    "0x{ret:08X} => {{ gcrecomp_core::runtime::jmp::landed(); __blk = {blk}; continue; }} "
+                                )
+                            })
+                            .collect();
+                        format!(
+                            " if gcrecomp_core::runtime::jmp::unwinding() {{ match gcrecomp_core::runtime::jmp::target() {{ {arms}_ => {{ {RET} }} }} }}"
+                        )
+                    }
+                    None => format!(" if gcrecomp_core::runtime::jmp::unwinding() {{ {RET} }}"),
+                };
+            }
+            if !in_fn || !line.contains("let _ = ") {
+                out.push_str(line);
+                continue;
+            }
+            let mut rest = line;
+            while let Some(i) = rest.find("let _ = ") {
+                let after = &rest[i..];
+                match after.find(");") {
+                    Some(e) if after[..e].ends_with("ctx, memory") => {
+                        out.push_str(&rest[..i + e + 2]);
+                        out.push_str(&check);
+                        rest = &after[e + 2..];
+                    }
+                    _ => {
+                        out.push_str(&rest[..i + 8]);
+                        rest = &after[8..];
+                    }
+                }
+            }
+            out.push_str(rest);
+        }
+        out
+    }
+
     fn data_code_pointers(dol_file: &DolFile) -> std::collections::BTreeSet<u32> {
         let in_text = |v: u32| {
             v & 3 == 0
@@ -1241,6 +1365,26 @@ mod tests {
             .enumerate()
             .map(|(i, &w)| Instruction::decode(w, base + (i as u32) * 4).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn longjmp_unwinds_to_the_setjmp_caller() {
+        let code = "pub fn caller_80001000(ctx: &mut CpuContext, memory: &mut MemoryManager) -> Result<Option<u32>> {\n    \
+            ctx.lr = 0x80001010u32; let _ = sj_80000100(ctx, memory); gcrecomp_core::runtime::note_return(0x80001000u32); __blk = 3u32;\n    \
+            ctx.lr = 0x80001020u32; let _ = call_function_by_address(ctx.gpr[12], ctx, memory); __blk = 4u32;\n}\n\
+            pub fn other_80002000(ctx: &mut CpuContext, memory: &mut MemoryManager) -> Result<Option<u32>> {\n    \
+            ctx.lr = 0x80002008u32; let _ = lj_80000200(ctx, memory); __blk = 1u32;\n    let _ = w32(memory, 0, 0);\n}\n";
+        let setjmps: std::collections::HashSet<String> = ["sj_80000100".to_string()].into();
+        let out = RecompilationPipeline::add_longjmp_unwinding(code, &setjmps);
+        let caller = out.split("pub fn other").next().unwrap();
+        // Both calls in the setjmp caller can land there and resume after setjmp.
+        assert_eq!(caller.matches("0x80001010 => { gcrecomp_core::runtime::jmp::landed(); __blk = 3u32; continue; }").count(), 2);
+        let other = out.split("pub fn other").nth(1).unwrap();
+        assert!(other.contains("let _ = lj_80000200(ctx, memory); if gcrecomp_core::runtime::jmp::unwinding() { return Ok(Some(ctx.gpr[3])); }"));
+        // Not a call: untouched.
+        assert!(other.contains("let _ = w32(memory, 0, 0);\n"));
+        // A game without setjmp is unchanged.
+        assert_eq!(RecompilationPipeline::add_longjmp_unwinding(code, &Default::default()), code);
     }
 
     #[test]

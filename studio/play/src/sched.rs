@@ -177,6 +177,20 @@ fn me() -> u32 {
     ME.with(|m| m.get())
 }
 
+/// OSThread the calling host thread runs (0 = not known yet).
+pub fn os_thread() -> u32 {
+    me()
+}
+
+/// Run the calling host thread as part of OSThread `addr` (the stacks a game
+/// switches between with longjmp all belong to the thread that runs them).
+pub fn join_os_thread(addr: u32) {
+    if addr != 0 {
+        ME.with(|m| m.set(addr));
+        gcrecomp_core::runtime::tools::set_thread(addr);
+    }
+}
+
 fn write_state(mem: &mut MemoryManager, t: &Thread) {
     let (st, queue) = match t.state {
         State::Ready => (ST_READY, 0),

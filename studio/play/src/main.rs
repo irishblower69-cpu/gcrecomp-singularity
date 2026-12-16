@@ -30,6 +30,7 @@ mod image;
 mod input;
 mod intro;
 mod irq;
+mod jmp;
 mod mmio;
 mod sched;
 mod sdl;
@@ -180,7 +181,7 @@ fn spawn_game(tx: std::sync::mpsc::SyncSender<Frame>) {
             }
             card::prepare();
             sched::set_memory(&mut memory);
-            install_hooks();
+            install_hooks(&memory);
             settings::apply_patches();
             audio::init(recompiled::active().symbols);
             gcrecomp_core::runtime::set_idle_hook(irq::interrupt_point);
@@ -205,9 +206,10 @@ fn spawn_game(tx: std::sync::mpsc::SyncSender<Frame>) {
 }
 
 /// Install every SDK replacement this game has a function for.
-fn install_hooks() {
+fn install_hooks(memory: &MemoryManager) {
     let names: std::collections::HashSet<&str> = recompiled::active().symbols.iter().map(|s| s.1).collect();
     let mut hooks = hle::handlers();
+    jmp::install(memory, recompiled::active().symbols, &mut hooks);
     if std::env::var("GCRECOMP_NO_HLE").is_ok() {
         hooks.clear();
     }

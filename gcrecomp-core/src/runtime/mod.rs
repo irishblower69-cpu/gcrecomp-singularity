@@ -1,6 +1,7 @@
 pub mod calling;
 pub mod context;
 pub mod hle;
+pub mod jmp;
 pub mod memory;
 pub mod ppc;
 pub mod sdk;
