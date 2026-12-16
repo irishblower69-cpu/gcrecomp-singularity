@@ -81,3 +81,6 @@ This file is generated from `studio/src/commands.rs` (`--cli help md`).
 | `debug <ID> symbols dolphin match [dry]` | Name functions from Dolphin .dsy/.csv/.mega files in signatures\. |
 | `debug <ID> symbols dolphin recheck [dry]` | Remove untrusted signature names (under 16 instructions, Wii names in a GameCube game) and clean names written whole. Also runs before `dolphin match`. |
 | `debug <ID> symbols dolphin export` | Write <game>\dolphin\<ID>.map/.dsy/.csv for Dolphin's debugger. |
+| `debug <ID> rels scan` | List the game's REL modules (placed as the recompiler places them) and how many functions have names. |
+| `debug <ID> rels match [dry] [nodol] [noshared]` | Name REL functions from main.dol (masked code + agreeing calls) and give identical functions in 2+ modules one shared name; writes <game>\rels\<module>.txt and matches.csv. |
+| `debug <ID> rels undo` | Put the module names back as before the last match. |

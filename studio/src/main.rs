@@ -24,6 +24,8 @@ mod nwii;
 mod nwiirel;
 mod ops;
 mod programs;
+mod relmatch;
+mod relmatch_ui;
 mod source;
 mod symaccurate;
 mod symmatch;
@@ -48,6 +50,7 @@ enum Page {
     Decompile,
     Recompile,
     Functions,
+    Modules,
     Debug,
     Commands,
     Dependencies,
@@ -148,6 +151,7 @@ struct App {
     last_output: Option<PathBuf>,
     dbg: DebugState,
     fx: functions_ui::FunctionsState,
+    rm: relmatch_ui::ModulesState,
     /// The Commands page.
     cmds: commands::CommandsState,
     /// Game <ID> stands for on the Commands page ("" = automatic).
@@ -241,6 +245,7 @@ impl App {
                 ..Default::default()
             },
             fx: functions_ui::FunctionsState::default(),
+            rm: relmatch_ui::ModulesState::default(),
             cmds: commands::CommandsState::default(),
             cmds_game: String::new(),
             root,
@@ -259,6 +264,7 @@ impl App {
                 Some("recompile") => Page::Recompile,
                 Some("debug") => Page::Debug,
                 Some("functions") => Page::Functions,
+                Some("modules") => Page::Modules,
                 Some("commands") => Page::Commands,
                 Some("dependencies") => Page::Dependencies,
                 _ => Page::Library,
@@ -1409,6 +1415,7 @@ impl eframe::App for App {
                     (Page::Decompile, "Decompile", "DOL -> assembly / C"),
                     (Page::Recompile, "Recompile", "DOL -> Rust -> .exe"),
                     (Page::Functions, "Functions", "Found / unfound / unmatched, search, test"),
+                    (Page::Modules, "Modules", "REL modules: name their functions from main.dol and each other"),
                     (Page::Debug, "Debug", "Functions, issues, test runs"),
                     (Page::Commands, "Commands", "Every command, and a prompt to run them"),
                     (Page::Dependencies, "Dependencies", "Tools and downloads"),
@@ -1445,6 +1452,7 @@ impl eframe::App for App {
                         Page::Decompile => self.page_decompile(ui),
                         Page::Recompile => self.page_recompile(ui),
                         Page::Functions => self.page_functions(ui),
+                        Page::Modules => self.page_modules(ui),
                         Page::Debug => self.page_debug(ui),
                         Page::Commands => self.page_commands(ui),
                         Page::Dependencies => self.page_deps(ui),

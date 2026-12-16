@@ -1047,6 +1047,9 @@ pub fn cli(root: &Path, rec_out: &Path, dec_out: &Path, args: &[String]) -> i32 
     if cmd == "symbols" {
         return crate::symmatch::cli(root, &dec, &games, game, rest);
     }
+    if cmd == "rels" {
+        return crate::relmatch::cli(game, rest);
+    }
     if cmd == "switches" {
         out(json!(SWITCHES.iter().map(|(k, v, d)| json!({ "name": k, "value": v, "what": d })).collect::<Vec<_>>()));
         return 0;
@@ -1226,6 +1229,10 @@ fn help_json(games: &[Game]) -> Value {
             "symbols dolphin scan [dry]": "Dolphin's function finder; adds functions symbols.txt lacks",
             "symbols dolphin get": "download Dolphin's signature database totaldb.dsy into <studio>\\signatures",
             "symbols dolphin match [dry]": "name functions from Dolphin .dsy/.csv/.mega files in <studio>\\signatures",
+            "symbols dolphin recheck [dry]": "remove untrusted signature names (other games' C++ code on short functions, Wii names in a GameCube game) and clean names written whole",
+            "rels [scan]": "the game's REL modules, placed as the recompiler places them, and how many of their functions have names",
+            "rels match [dry] [nodol] [noshared]": "name REL functions from main.dol (masked code, agreeing calls into main.dol) and give identical functions in 2+ modules one shared name; writes <game>\\rels\\<module>.txt and matches.csv (backup kept)",
+            "rels undo": "put the module names back as before the last match",
             "symbols dolphin export": "write <game>\\dolphin\\<ID>.map/.dsy/.csv for Dolphin's debugger",
             "tools run [seconds=30] [func=<name|addr>] [hit=1] [state] [dump] [watch] [ring=2000] [mem=addr:len:r|w|rw,...] [strict=0|1|stop] [sdk] [mmio] [threads] [gx=frame:count] [markers] [skip=name[=r3],...] [record] [play=<.gcin|.dtm>] [autopress=...] [NAME=VALUE ...]": "run with the runtime debug tools (CPU state before/after with paired singles and GQRs, call ring, stack backtraces, memory watchpoints, guard checks, missing indirect targets, SDK call log, MMIO monitor, thread/interrupt log with deadlock detection, GX FIFO dump + TEV/texture state, snapshots, overrides, input record/replay); returns a summary",
             "tools results [summary|state|ring|memwatch|badmem|missing|sdk|mmio|threads|gx|snapshots|crash] [dir=<run-*.tools>]": "read the latest tools run (or dir=)",
