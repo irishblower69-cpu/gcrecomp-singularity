@@ -209,6 +209,12 @@ impl Dol {
     pub fn in_text(&self, addr: u32) -> bool {
         self.text.iter().any(|(a, _, s)| addr >= *a && addr < a + s)
     }
+
+    /// A Wii program: its SDK version strings say `<< RVL_SDK` (GameCube
+    /// games say `<< Dolphin SDK`).
+    pub fn is_wii(&self) -> bool {
+        self.data.windows(9).any(|w| w == b"<< RVL_SD")
+    }
 }
 
 // ---------------------------------------------------------- fingerprints --
@@ -675,7 +681,7 @@ pub fn auto_fetch(
     }
     let dbs = crate::dolphinsym::databases(root);
     if !dbs.is_empty() {
-        let r = crate::dolphinsym::match_dbs(&dol, &syms, &dbs);
+        let r = crate::dolphinsym::match_dbs(&dol, &syms, &dbs, dol.is_wii());
         add(&mut all, &mut taken, r, "Dolphin's signature database".into());
     }
     // Never give two functions the same new name.
@@ -1045,13 +1051,14 @@ pub fn cli(root: &Path, dec_out: &Path, games: &[Game], g: &Game, rest: &[&str])
         "dolphin" => match rest.get(1).copied().unwrap_or("") {
             "scan" => crate::dolphinsym::run_scan(g, dry).map(|m| (Vec::new(), m)),
             "match" => crate::dolphinsym::run_match(root, g, dry),
+            "recheck" => crate::dolphinsym::run_recheck(root, g, dry),
             "export" => crate::dolphinsym::run_export(g).map(|m| (Vec::new(), m)),
             "get" => {
                 let c = crate::jobs::Ctx::default();
                 c.echo_stderr();
                 crate::dolphinsym::get_totaldb(&c, root).map(|m| (Vec::new(), m))
             }
-            o => Err(format!("symbols dolphin {o}: scan [dry], match [dry], get, export")),
+            o => Err(format!("symbols dolphin {o}: scan [dry], match [dry], recheck [dry], get, export")),
         },
         "generate" => {
             let c = crate::jobs::Ctx::default();

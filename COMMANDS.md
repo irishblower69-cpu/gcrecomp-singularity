@@ -79,4 +79,5 @@ This file is generated from `studio/src/commands.rs` (`--cli help md`).
 | `debug <ID> symbols dolphin scan [dry]` | Dolphin's function finder; adds functions symbols.txt lacks. |
 | `debug <ID> symbols dolphin get` | Download Dolphin's signature database totaldb.dsy into signatures\. |
 | `debug <ID> symbols dolphin match [dry]` | Name functions from Dolphin .dsy/.csv/.mega files in signatures\. |
+| `debug <ID> symbols dolphin recheck [dry]` | Remove untrusted signature names (under 16 instructions, Wii names in a GameCube game) and clean names written whole. Also runs before `dolphin match`. |
 | `debug <ID> symbols dolphin export` | Write <game>\dolphin\<ID>.map/.dsy/.csv for Dolphin's debugger. |

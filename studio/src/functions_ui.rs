@@ -510,6 +510,9 @@ impl App {
                     if ui.add_enabled(!busy && !dbs.is_empty(), egui::Button::new(RichText::new("Name functions").strong().color(ACCENT))).clicked() {
                         action = Some(("dmatch", false));
                     }
+                    if ui.add_enabled(!busy, egui::Button::new("Re-check names")).on_hover_text("Remove names a signature database gave functions too short or too common to trust (under 16 instructions), Wii names in a GameCube game, and clean names written whole (Foo::Bar(int))").clicked() {
+                        action = Some(("drecheck", false));
+                    }
                     if ui.add_enabled(!busy, egui::Button::new("Export for Dolphin")).on_hover_text("Write <game>\\dolphin\\<ID>.map / .dsy / .csv").clicked() {
                         action = Some(("dexport", true));
                     }
@@ -592,6 +595,7 @@ impl App {
                     "dscan" => crate::dolphinsym::run_scan(&g, false).map(|m| (Vec::new(), m)),
                     "dget" => crate::dolphinsym::get_totaldb(c, &root).map(|m| (Vec::new(), m)),
                     "dmatch" => crate::dolphinsym::run_match(&root, &g, dry),
+                    "drecheck" => crate::dolphinsym::run_recheck(&root, &g, dry),
                     "dexport" => crate::dolphinsym::run_export(&g).map(|m| (Vec::new(), m)),
                     "coverage" => symmatch::coverage_text(&g).map(|m| (Vec::new(), m)),
                     _ => symmatch::undo(&g.dir.join("symbols.txt")).map(|b| (Vec::new(), format!("Restored symbols.txt from {}", b.display()))),

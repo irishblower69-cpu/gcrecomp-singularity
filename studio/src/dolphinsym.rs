@@ -327,19 +327,201 @@ pub fn databases(root: &Path) -> Vec<(PathBuf, Db)> {
 
 // --------------------------------------------------------------- matching --
 
-/// Name generic functions from Dolphin signature databases. Hash entries
-/// match by checksum over the function as Dolphin analyses it (cut at the
-/// known size), with the same size, at least 16 instructions and a checksum
-/// unique in the game; `.mega` entries match code word by word.
-pub fn match_dbs(dol: &Dol, targets: &[Sym], dbs: &[(PathBuf, Db)]) -> Vec<Rename> {
-    let mut hashes: HashMap<u32, (u32, u32)> = HashMap::new(); // addr -> (checksum, size)
+/// Fewest bytes (16 instructions) a function needs before a signature match
+/// is trusted: Dolphin's checksum keeps only opcodes and `.mega` code has
+/// wildcards, so a 3-instruction getter "matches" functions of every game in
+/// the database (Mario Party 7 got Mario Strikers and Wii names this way).
+pub const MIN_SIZE: u32 = 64;
+
+/// Same size as the database entry, long enough, checksum unique in the game.
+fn hash_ok(entry_size: u32, size: u32, count: u32) -> bool {
+    entry_size == size && size >= MIN_SIZE && count == 1
+}
+
+/// Dolphin checksums of `syms` (addr -> (checksum, size)) and how many
+/// functions share each checksum.
+fn checksums(dol: &Dol, syms: &[Sym]) -> (HashMap<u32, (u32, u32)>, HashMap<u32, u32>) {
+    let mut hashes = HashMap::new();
     let mut count: HashMap<u32, u32> = HashMap::new();
-    for t in targets {
+    for t in syms {
         if let Some((size, sum)) = analyze(dol, t.addr, t.size) {
             hashes.insert(t.addr, (sum, size));
             *count.entry(sum).or_default() += 1;
         }
     }
+    (hashes, count)
+}
+
+/// The first `.mega` signature whose code is this function's code.
+fn mega_match(dol: &Dol, t: &Sym, sigs: &[Mega]) -> Option<usize> {
+    let n = (t.size / 4) as usize;
+    if n == 0 {
+        return None;
+    }
+    let words: Vec<u32> = (0..n).map(|i| dol.word(t.addr + 4 * i as u32)).collect::<Option<_>>()?;
+    sigs.iter()
+        .position(|s| s.code.len() == n && s.code.iter().zip(&words).all(|(c, w)| *c == 0 || c == w))
+}
+
+/// Names that exist only in Wii software (Wii Remote, IOS/IPC, NAND, SYSCONF,
+/// the Bluetooth stack, the Home Button menu, WiiConnect24): never right in a
+/// GameCube game. Checked on the raw and the cleaned name.
+pub fn wii_only(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "WPAD", "KPAD", "WUD", "IPC", "IOS_", "iosAlloc", "iosFree", "iosCreateHeap", "NAND", "SCGet", "SCSet",
+        "SCInit", "SCCheckStatus", "SCFlush", "SCReload", "bta_", "btm_", "btu_", "bte_", "btsnd_", "l2c_", "l2cu_",
+        "gap_", "sdp_", "hcisu_", "gdev_", "HBM", "nw4hbm", "homebutton", "NWC24", "WENC", "ESP_", "DWC_", "__OSInitIPC",
+        "VI__AUTO", "OSGetResetCode", "__OSGetIOSRev", "SDK_RVL",
+    ];
+    let clean = crate::symmatch::clean(name);
+    PREFIXES.iter().any(|p| name.starts_with(p) || clean.starts_with(p))
+}
+
+/// A name symbols.txt can't hold: whitespace cuts it short (`Foo::Bar(unsigned`
+/// is all that's left of `Foo::Bar(unsigned long)`), and a cut demangled name
+/// leaves unbalanced brackets in everything made from it.
+pub fn broken_name(name: &str) -> bool {
+    name.contains(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | '\\' | ';' | '='))
+}
+
+/// A demangled C++ name (`Class::Method(args)`): in Dolphin's database these
+/// come from one game's own code, unlike the SDK's plain C names.
+fn cxx_name(name: &str) -> bool {
+    let n = name.split('\t').next().unwrap_or("");
+    n.contains("::") || n.contains('(')
+}
+
+/// Re-check names already in symbols.txt against today's rules: names from
+/// another game's code a signature database gave a function too short or too
+/// common to trust, Wii names in a GameCube game, and names written whole
+/// (`Foo::Bar(int)`).
+/// Names in `keep` (address, name) are trusted (the game's first symbols.txt,
+/// before any matching). Returns renames: back to `fn_XXXXXXXX`, or to the
+/// cleaned name.
+pub fn recheck(dol: &Dol, syms: &[Sym], dbs: &[(PathBuf, Db)], keep: &HashSet<(u32, String)>) -> Vec<Rename> {
+    let wii = dol.is_wii();
+    let (hashes, count) = checksums(dol, syms);
+    let clean = crate::symmatch::clean;
+    let first = |n: &str| clean(n.split('\t').next().unwrap_or("").trim());
+    // Database names by checksum (every entry, not only the last one).
+    let mut by_sum: HashMap<u32, Vec<&Entry>> = HashMap::new();
+    for (_, db) in dbs {
+        if let Db::Hash(h) = db {
+            for e in h {
+                by_sum.entry(e.checksum).or_default().push(e);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut taken: HashSet<String> = syms.iter().map(|s| s.name.clone()).collect();
+    for s in syms {
+        if is_generic(&s.name) || keep.contains(&(s.addr, s.name.clone())) {
+            continue;
+        }
+        let name = clean(&s.name);
+        let back = |how: &str| Rename { addr: s.addr, old: s.name.clone(), new: format!("fn_{:08X}", s.addr), how: how.into() };
+        if !wii && wii_only(&s.name) {
+            out.push(back("Wii-only name in a GameCube game"));
+            continue;
+        }
+        // Came from a database entry of another game's own code (stored as a
+        // C++ name, `Goalie::Strafe(unsigned long)`), under the old rules?
+        // SDK and library functions are stored as plain C names and are kept:
+        // every GameCube game links the same SDK.
+        let mut foreign = false;
+        let mut trusted = false;
+        if let Some(&(sum, size)) = hashes.get(&s.addr) {
+            for e in by_sum.get(&sum).into_iter().flatten() {
+                if first(&e.name) == name {
+                    foreign |= cxx_name(&e.name);
+                    trusted |= hash_ok(e.size, size, count[&sum]);
+                }
+            }
+        }
+        for (_, db) in dbs {
+            if let Db::Mega(sigs) = db {
+                if let Some(i) = mega_match(dol, s, sigs) {
+                    if first(&sigs[i].name) == name {
+                        foreign |= cxx_name(&sigs[i].name);
+                        trusted |= s.size >= MIN_SIZE;
+                    }
+                }
+            }
+        }
+        if foreign && !trusted {
+            out.push(back(&format!(
+                "signature match on {} bytes: too short or not unique to trust",
+                s.size
+            )));
+        } else if broken_name(&s.name) && name != s.name && taken.insert(name.clone()) {
+            out.push(Rename { addr: s.addr, old: s.name.clone(), new: name, how: "name cleaned (written whole)".into() });
+        } else if broken_name(&s.name) {
+            out.push(back("broken name"));
+        }
+    }
+    out
+}
+
+/// The game's first symbols.txt (its oldest backup), whose names came from
+/// decomp-toolkit or a real map rather than from matching.
+fn first_names(path: &Path) -> HashSet<(u32, String)> {
+    let Some(dir) = path.parent() else { return HashSet::new() };
+    let oldest = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("symbols.txt.bak-")))
+        .min_by_key(|p| {
+            p.file_name()
+                .and_then(|n| n.to_string_lossy().rsplit('-').next().and_then(|s| s.parse::<u64>().ok()))
+                .unwrap_or(u64::MAX)
+        });
+    let src = oldest.unwrap_or_else(|| path.to_path_buf());
+    fs::read_to_string(src)
+        .map(|t| parse_symbols_txt(&t).into_iter().filter(|s| !is_generic(&s.name)).map(|s| (s.addr, s.name)).collect())
+        .unwrap_or_default()
+}
+
+/// Re-check the game's symbols.txt (see `recheck`) and write the fixes; a
+/// learnt `<studio>\signatures\<ID>.sig` is learnt again so the bad names
+/// don't spread to other games.
+pub fn run_recheck(root: &Path, g: &Game, dry: bool) -> Result<(Vec<Rename>, String), String> {
+    let (dol, syms, path) = load_game(g)?;
+    if syms.is_empty() {
+        return Err(format!("{} has no symbols.txt", g.id));
+    }
+    let dbs = databases(root);
+    let keep = first_names(&path);
+    let r = recheck(&dol, &syms, &dbs, &keep);
+    let reverted = r.iter().filter(|x| is_generic(&x.new)).count();
+    let mut msg = format!(
+        "{}: re-checked {} named functions: {reverted} untrusted names removed, {} names cleaned.",
+        g.id,
+        syms.iter().filter(|s| !is_generic(&s.name)).count(),
+        r.len() - reverted
+    );
+    if !dry && !r.is_empty() {
+        let bak = crate::symmatch::apply(&path, &r)?;
+        msg += &format!(" Written to symbols.txt (backup {}).", bak.display());
+        if root.join("signatures").join(format!("{}.sig", g.id)).is_file() {
+            msg += &format!(" {}", crate::symmatch::run_learn(root, g)?);
+        }
+    }
+    Ok((r, msg))
+}
+
+/// Name generic functions from Dolphin signature databases. Hash entries
+/// match by checksum over the function as Dolphin analyses it (cut at the
+/// known size), with the same size, at least 16 instructions and a checksum
+/// unique in the game; `.mega` entries match code word by word, also 16+
+/// instructions and fitting one function only. Wii names are never given to
+/// a GameCube game (`wii` = the DOL is a Wii program).
+pub fn match_dbs(dol: &Dol, targets: &[Sym], dbs: &[(PathBuf, Db)], wii: bool) -> Vec<Rename> {
+    let (hashes, count) = checksums(dol, targets);
+    // Signatures a GameCube game can't contain, and names that only matched
+    // because they are short (see MIN_SIZE).
+    let fits = |name: &str| wii || !wii_only(name);
     let mut used: HashSet<String> = targets.iter().filter(|t| !is_generic(&t.name)).map(|t| t.name.clone()).collect();
     let mut out = Vec::new();
     let mut done: HashSet<u32> = HashSet::new();
@@ -361,7 +543,7 @@ pub fn match_dbs(dol: &Dol, targets: &[Sym], dbs: &[(PathBuf, Db)]) -> Vec<Renam
                     // The checksum keeps only opcodes, so short functions collide
                     // (Dolphin renames on any hit): require the same size, a
                     // checksum unique in this game, and 16+ instructions.
-                    if e.size == size && size >= 64 && count[&sum] == 1 && !is_generic(&name) && !used.contains(&name) {
+                    if hash_ok(e.size, size, count[&sum]) && fits(&name) && !is_generic(&name) && !used.contains(&name) {
                         used.insert(name.clone());
                         done.insert(t.addr);
                         out.push(Rename { addr: t.addr, old: t.name.clone(), new: name, how: format!("Dolphin {file}") });
@@ -369,22 +551,27 @@ pub fn match_dbs(dol: &Dol, targets: &[Sym], dbs: &[(PathBuf, Db)]) -> Vec<Renam
                 }
             }
             Db::Mega(sigs) => {
+                // Code compared word by word, but wildcards make short
+                // signatures fit many functions: 16+ instructions, and the
+                // signature must fit one function of the game only.
+                let mut hits: HashMap<usize, Vec<&Sym>> = HashMap::new();
                 for t in targets {
-                    if !is_generic(&t.name) || done.contains(&t.addr) || t.size == 0 {
+                    if !is_generic(&t.name) || done.contains(&t.addr) || t.size < MIN_SIZE {
                         continue;
                     }
-                    let n = (t.size / 4) as usize;
-                    let words: Option<Vec<u32>> = (0..n).map(|i| dol.word(t.addr + 4 * i as u32)).collect();
-                    let Some(words) = words else { continue };
-                    if let Some(s) = sigs.iter().find(|s| {
-                        s.code.len() == n && s.code.iter().zip(&words).all(|(c, w)| *c == 0 || c == w)
-                    }) {
-                        let name = crate::symmatch::clean(s.name.split('\t').next().unwrap_or("").trim());
-                        if !is_generic(&name) && !used.contains(&name) {
-                            used.insert(name.clone());
-                            done.insert(t.addr);
-                            out.push(Rename { addr: t.addr, old: t.name.clone(), new: name, how: format!("Dolphin {file}") });
-                        }
+                    if let Some(i) = mega_match(dol, t, sigs) {
+                        hits.entry(i).or_default().push(t);
+                    }
+                }
+                let mut hits: Vec<(usize, Vec<&Sym>)> = hits.into_iter().collect();
+                hits.sort_by_key(|(_, ts)| ts[0].addr);
+                for (i, ts) in hits {
+                    let [t] = ts[..] else { continue };
+                    let name = crate::symmatch::clean(sigs[i].name.split('\t').next().unwrap_or("").trim());
+                    if fits(&name) && !is_generic(&name) && !used.contains(&name) {
+                        used.insert(name.clone());
+                        done.insert(t.addr);
+                        out.push(Rename { addr: t.addr, old: t.name.clone(), new: name, how: format!("Dolphin {file}") });
                     }
                 }
             }
@@ -493,7 +680,11 @@ pub fn run_match(root: &Path, g: &Game, dry: bool) -> Result<(Vec<Rename>, Strin
     if dbs.is_empty() {
         return Err("No Dolphin signature files in <studio>\\signatures: press Get Dolphin's database (totaldb.dsy) or add .dsy/.csv/.mega files".into());
     }
-    let r = match_dbs(&dol, &syms, &dbs);
+    // Names earlier, looser runs gave are checked first, so they don't block
+    // the right names.
+    let (fixed, mut pre) = run_recheck(root, g, dry)?;
+    let syms = if dry || fixed.is_empty() { syms } else { load_game(g)?.1 };
+    let r = match_dbs(&dol, &syms, &dbs, dol.is_wii());
     // Check against names the game already has: how often the database agrees.
     let (mut hit, mut same, mut same_size) = (0, 0, 0);
     for t in syms.iter().filter(|t| !is_generic(&t.name)) {
@@ -530,6 +721,10 @@ pub fn run_match(root: &Path, g: &Game, dry: bool) -> Result<(Vec<Rename>, Strin
         names.join(", "),
         r.len()
     );
+    if !fixed.is_empty() {
+        pre.insert(0, ' ');
+        msg += &pre;
+    }
     if !dry && !r.is_empty() {
         let bak = crate::symmatch::apply(&path, &r)?;
         msg += &format!(" Written to symbols.txt (backup {}). Recompile to use the names.", bak.display());
@@ -606,5 +801,76 @@ mod tests {
         assert_eq!(opcode_bits(0x4E80_0020), 0x4C00_0020);
         // bl: primary 18 keeps only the opcode.
         assert_eq!(opcode_bits(0x4800_1235), 0x4800_0000);
+    }
+
+    /// A DOL with one text section of `words` at 0x80003100.
+    fn dol(words: &[u32], tag: &str) -> Dol {
+        let mut b = vec![0u8; 0x100];
+        b[0..4].copy_from_slice(&0x100u32.to_be_bytes());
+        b[0x48..0x4C].copy_from_slice(&0x8000_3100u32.to_be_bytes());
+        b[0x90..0x94].copy_from_slice(&((words.len() * 4) as u32).to_be_bytes());
+        for w in words {
+            b.extend_from_slice(&w.to_be_bytes());
+        }
+        let p = std::env::temp_dir().join(format!("gcrecomp-dolphinsym-{tag}-{}.dol", std::process::id()));
+        fs::write(&p, &b).unwrap();
+        let d = Dol::load(&p).unwrap();
+        let _ = fs::remove_file(&p);
+        d
+    }
+
+    #[test]
+    fn names_symbols_txt_cant_hold() {
+        assert!(broken_name("JASSeqCtrl::setIntrMask(unsigned"));
+        assert!(broken_name("Foo::Bar(void)"));
+        assert!(!broken_name("setIntrMask__10JASSeqCtrlFUl"));
+        assert!(!broken_name("HuPrcCall"));
+        assert!(wii_only("WPADGetDpdSensitivity"));
+        assert!(wii_only("homebutton::MotorCallback(OSAlarm"));
+        assert!(wii_only("bta_sys_set_trace_level"));
+        assert!(!wii_only("OSReport"));
+        assert!(!wii_only("HuPadRead"));
+    }
+
+    #[test]
+    fn recheck_removes_short_signature_names_and_wii_names() {
+        // f1: li r3,0 / blr (8 bytes), f2: 16 x addi + blr (68 bytes),
+        // f3: li r3,1 / blr, named after a Wii function, f4: li r3,2 / blr,
+        // an SDK function (plain C name in the database).
+        let mut w = vec![0x3860_0000, 0x4E80_0020];
+        w.extend(std::iter::repeat(0x3863_0001).take(16));
+        w.push(0x4E80_0020);
+        w.extend([0x3860_0001, 0x4E80_0020, 0x3880_0002, 0x4E80_0020]);
+        let d = dol(&w, "recheck");
+        let syms = vec![
+            Sym { addr: 0x8000_3100, size: 8, name: "Goalie::Strafe(unsigned".into() },
+            Sym { addr: 0x8000_3108, size: 68, name: "LongOne".into() },
+            Sym { addr: 0x8000_314C, size: 8, name: "WPADInit".into() },
+            Sym { addr: 0x8000_3154, size: 8, name: "GXSetCullMode".into() },
+        ];
+        let entry = |s: &Sym, name: &str| {
+            let (size, sum) = analyze(&d, s.addr, s.size).unwrap();
+            Entry { checksum: sum, size, name: name.into() }
+        };
+        let dbs = vec![(
+            PathBuf::from("totaldb.dsy"),
+            Db::Hash(vec![
+                entry(&syms[0], "Goalie::Strafe(unsigned long)"),
+                entry(&syms[1], "LongOne"),
+                entry(&syms[3], "GXSetCullMode"),
+            ]),
+        )];
+        let r = recheck(&d, &syms, &dbs, &HashSet::new());
+        let by: HashMap<u32, &str> = r.iter().map(|x| (x.addr, x.new.as_str())).collect();
+        assert_eq!(by.get(&0x8000_3100), Some(&"fn_80003100"), "8-byte match from another game's C++ code is dropped");
+        assert_eq!(by.get(&0x8000_3108), None, "68-byte unique match is kept");
+        assert_eq!(by.get(&0x8000_314C), Some(&"fn_8000314C"), "Wii name in a GameCube DOL is dropped");
+        assert_eq!(by.get(&0x8000_3154), None, "short SDK name is kept");
+        // A name from the game's first symbols.txt is trusted.
+        let keep: HashSet<(u32, String)> = [(0x8000_3100, syms[0].name.clone())].into();
+        assert!(recheck(&d, &syms, &dbs, &keep).iter().all(|x| x.addr != 0x8000_3100));
+        // match_dbs no longer gives the short one a name.
+        let generic = vec![Sym { name: "fn_80003100".into(), ..syms[0].clone() }];
+        assert!(match_dbs(&d, &generic, &dbs, false).is_empty());
     }
 }
