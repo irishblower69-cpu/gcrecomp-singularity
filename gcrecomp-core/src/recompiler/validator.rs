@@ -38,6 +38,24 @@ impl CodeValidator {
     /// ```rust
     /// CodeValidator::validate_rust_code(&generated_code)?;
     /// ```
+    /// Where the first unbalanced line is (code already stripped of comments
+    /// and literals): " First at line N: <line>", or "".
+    fn first_unbalanced(code: &str, open: char, close: char) -> String {
+        for (n, line) in code.lines().enumerate() {
+            if line.matches(open).count() != line.matches(close).count()
+                && !line.trim_end().ends_with('{')
+                && !line.trim_start().starts_with('}')
+                && line.trim() != ")"
+                && !line.trim_end().ends_with('(')
+                && !line.trim_start().starts_with(')')
+            {
+                let shown: String = line.trim().chars().take(300).collect();
+                return format!(" First at line {}: {shown}", n + 1);
+            }
+        }
+        String::new()
+    }
+
     /// The code with `//` and `/* */` comments and string, raw string and char
     /// literals blanked out (lifetimes such as `'a` are kept).
     pub fn strip_comments_and_literals(code: &str) -> String {
@@ -165,8 +183,8 @@ impl CodeValidator {
         if open_braces != close_braces {
             return Err(RecompilerError::ValidationError(
                 format!(
-                    "Unbalanced braces in generated code: {} open, {} close. This indicates a syntax error in code generation.",
-                    open_braces, close_braces
+                    "Unbalanced braces in generated code: {} open, {} close. This indicates a syntax error in code generation.{}",
+                    open_braces, close_braces, Self::first_unbalanced(code, '{', '}')
                 )
             ).into());
         }
@@ -177,8 +195,8 @@ impl CodeValidator {
         if open_parens != close_parens {
             return Err(RecompilerError::ValidationError(
                 format!(
-                    "Unbalanced parentheses in generated code: {} open, {} close. This indicates a syntax error in code generation.",
-                    open_parens, close_parens
+                    "Unbalanced parentheses in generated code: {} open, {} close. This indicates a syntax error in code generation.{}",
+                    open_parens, close_parens, Self::first_unbalanced(code, '(', ')')
                 )
             ).into());
         }
@@ -255,5 +273,12 @@ mod bracket_tests {
                     /* (( [ */ fn g() {}\n";
         assert!(CodeValidator::validate_rust_code(code).is_ok());
         assert!(CodeValidator::validate_rust_code("fn f() { (( }").is_err());
+    }
+
+    #[test]
+    fn unbalanced_error_names_the_line() {
+        let code = "pub fn f() {\n    let a = (1 + 2;\n}\n";
+        let e = CodeValidator::validate_rust_code(code).unwrap_err().to_string();
+        assert!(e.contains("First at line 2: let a = (1 + 2;"), "{e}");
     }
 }

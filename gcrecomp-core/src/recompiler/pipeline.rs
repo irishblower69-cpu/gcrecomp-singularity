@@ -401,7 +401,12 @@ impl RecompilationPipeline {
 
         // Step 7: Validation
         log::info!("Step 7: Validating generated code...");
-        CodeValidator::validate_rust_code(&rust_code)?;
+        if let Err(e) = CodeValidator::validate_rust_code(&rust_code) {
+            // Keep the rejected code so the problem can be found.
+            let bad = format!("{output_path}.invalid.rs");
+            let _ = std::fs::write(&bad, &rust_code);
+            return Err(anyhow::anyhow!("{e}\nThe generated code was saved to {bad}"));
+        }
 
         // Step 8: Write output + the embedded memory image next to it.
         log::info!("Step 8: Writing output to {}...", output_path);
