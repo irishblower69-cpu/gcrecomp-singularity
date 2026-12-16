@@ -845,19 +845,20 @@ pub fn coverage(dol: &Dol, syms: &[Sym]) -> (u64, u64, Vec<(u32, u32)>) {
                 i += 1;
             }
             let inside = i < v.len() && v[i].addr <= a;
-            let w = dol.word(a).unwrap_or(0);
-            if w != 0 {
-                code += 4;
-                if inside {
-                    covered += 4;
-                }
-            }
             if inside {
+                // The whole function is covered code (its zero words too).
+                let fe = (v[i].addr + v[i].size).min(end);
+                code += (fe - a) as u64;
+                covered += (fe - a) as u64;
                 if let Some(g) = gap.take() {
                     gaps.push((g, a));
                 }
-                a = (v[i].addr + v[i].size).min(end);
+                a = fe;
                 continue;
+            }
+            let w = dol.word(a).unwrap_or(0);
+            if w != 0 {
+                code += 4;
             }
             if w != 0 && gap.is_none() {
                 gap = Some(a);
@@ -868,8 +869,7 @@ pub fn coverage(dol: &Dol, syms: &[Sym]) -> (u64, u64, Vec<(u32, u32)>) {
             gaps.push((g, end));
         }
     }
-    // Inside a function, count the zero words too (they are its code).
-    (covered.min(code), code, gaps)
+    (covered, code, gaps)
 }
 
 /// Labels and objects symbols.txt puts in code sections (`.init`/`.text`):
@@ -1005,17 +1005,21 @@ pub fn generate(ctx: &crate::jobs::Ctx, root: &Path, g: &Game, dec_out: &Path) -
 
 /// One line on function coverage and naming, with the first gaps.
 pub fn coverage_text(g: &Game) -> Result<String, String> {
-    let (dol, syms, _) = game_syms(g)?;
-    let (cov, code, gaps) = coverage(&dol, &syms);
+    let (dol, syms, path) = game_syms(g)?;
+    let (cov, code, all_gaps) = coverage(&dol, &syms);
+    // Gaps symbols.txt marks as data (labels/objects in .init/.text) aren't code.
+    let data = code_data_symbols(&fs::read_to_string(&path).unwrap_or_default());
+    let gaps = without_data(all_gaps.clone(), &data);
     let named = syms.iter().filter(|s| !is_generic(&s.name)).count();
     let gl: Vec<String> = gaps.iter().take(50).map(|(a, b)| format!("{a:08X}-{b:08X}")).collect();
     Ok(format!(
-        "{}: {} functions, {named} with real names ({:.1}%); code covered by functions {:.2}% ({cov} of {code} bytes), {} gaps{}{}",
+        "{}: {} functions, {named} with real names ({:.1}%); code covered by functions {:.2}% ({cov} of {code} bytes), {} gaps of code ({} more are data symbols.txt labels){}{}",
         g.id,
         syms.len(),
         named as f64 * 100.0 / syms.len().max(1) as f64,
         cov as f64 * 100.0 / code.max(1) as f64,
         gaps.len(),
+        all_gaps.len().saturating_sub(gaps.len()),
         if gl.is_empty() { "" } else { ": " },
         gl.join(" ")
     ))
