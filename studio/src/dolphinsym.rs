@@ -689,8 +689,10 @@ pub fn run_scan(g: &Game, dry: bool) -> Result<String, String> {
                 text.push('\n');
             }
         }
+        let ranges = dol.text_ranges();
         for f in &new {
-            text += &format!("{} = .text:0x{:08X}; // type:function size:0x{:X} scope:global\n", f.name, f.addr, f.size);
+            let sec = crate::symmatch::code_section(&ranges, f.addr);
+            text += &format!("{} = {sec}:0x{:08X}; // type:function size:0x{:X} scope:global\n", f.name, f.addr, f.size);
         }
         fs::write(&path, text).map_err(|e| e.to_string())?;
         if g.symbols.is_none() {

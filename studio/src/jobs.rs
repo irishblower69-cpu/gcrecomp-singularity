@@ -181,11 +181,14 @@ impl Ctx {
         ];
         // When the program last printed something, and what.
         let last = Arc::new(Mutex::new((Instant::now(), String::new())));
+        // Lines worth quoting if it fails (errors and panics first).
+        let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let readers: Vec<_> = pipes
             .into_iter()
             .map(|p| {
                 let me = self.clone();
                 let last = last.clone();
+                let tail = tail.clone();
                 std::thread::spawn(move || {
                     for line in BufReader::new(p).split(b'\n').map_while(Result::ok) {
                         let s = String::from_utf8_lossy(&line);
@@ -193,6 +196,12 @@ impl Ctx {
                         // Progress lines that redraw themselves (\r) keep only the last.
                         let s = s.rsplit('\r').next().unwrap_or(s);
                         if !s.trim().is_empty() {
+                            let mut t = tail.lock().unwrap();
+                            t.push(strip_ansi(s.trim()));
+                            if t.len() > 40 {
+                                t.remove(0);
+                            }
+                            drop(t);
                             *last.lock().unwrap() = (Instant::now(), s.trim().to_string());
                             me.log(s.to_string());
                         }
@@ -244,15 +253,41 @@ impl Ctx {
             Ok(())
         } else {
             Err(format!(
-                "{} failed ({status})",
+                "{} failed ({status}){}",
                 Path::new(cmd.get_program())
                     .file_name()
                     .unwrap_or_default()
-                    .to_string_lossy()
+                    .to_string_lossy(),
+                failure_reason(&tail.lock().unwrap())
             ))
         }
     }
 }
+
+/// The lines that say why a program failed: its error/panic lines, or else
+/// its last line.
+fn failure_reason(lines: &[String]) -> String {
+    let key = |l: &String| {
+        let x = l.to_lowercase();
+        x.contains("error") || x.contains("panicked") || x.contains("fatal") || x.contains("failed") || x.contains("exceeds")
+    };
+    let mut pick: Vec<&String> = lines.iter().filter(|l| key(l)).collect();
+    // A panic's message is on the line after "panicked at".
+    if let Some(i) = lines.iter().position(|l| l.contains("panicked at")) {
+        if let Some(n) = lines.get(i + 1) {
+            if !pick.contains(&n) {
+                pick.push(n);
+            }
+        }
+    }
+    if pick.is_empty() {
+        pick.extend(lines.last());
+    }
+    let n = pick.len();
+    let s: Vec<&str> = pick.into_iter().skip(n.saturating_sub(3)).map(|l| l.as_str()).collect();
+    if s.is_empty() { String::new() } else { format!(": {}", s.join(" | ")) }
+}
+
 
 /// Don't flash a console window for child processes.
 pub fn no_window(cmd: &mut Command) {
@@ -288,6 +323,25 @@ pub fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_reason_quotes_the_panic() {
+        let lines: Vec<String> = [
+            "\u{1b}[32m INFO\u{1b}[0m Rebuilding relocations and splitting",
+            "thread '<unnamed>' (27952) panicked at C:\\x\\fixedbitset-0.5.7\\src\\lib.rs:426:9:",
+            "insert at index 2416 exceeds fixedbitset size 2416",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        ]
+        .iter()
+        .map(|l| strip_ansi(l))
+        .collect();
+        assert_eq!(lines[0], " INFO Rebuilding relocations and splitting");
+        let r = failure_reason(&lines);
+        assert!(r.contains("panicked at") && r.contains("exceeds fixedbitset size 2416"), "{r}");
+        assert_eq!(failure_reason(&["done".into()]), ": done");
+    }
+
     #[test]
     fn strips_colours() {
         assert_eq!(

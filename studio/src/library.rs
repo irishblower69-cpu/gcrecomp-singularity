@@ -376,8 +376,11 @@ pub fn apply_disc_map(ctx: &Ctx, game: &mut Game) -> Result<usize, String> {
             for f in &fns {
                 if !seen.contains(&f.0) {
                     lines.push(format!(
-                        "{} = .text:0x{:08X}; // type:function size:0x{:X} scope:global",
-                        f.2, f.0, f.1
+                        "{} = {}:0x{:08X}; // type:function size:0x{:X} scope:global",
+                        f.2,
+                        crate::symmatch::code_section(&text, f.0),
+                        f.0,
+                        f.1
                     ));
                     renamed += 1;
                 }
@@ -389,8 +392,11 @@ pub fn apply_disc_map(ctx: &Ctx, game: &mut Game) -> Result<usize, String> {
             fns.iter()
                 .map(|f| {
                     format!(
-                        "{} = .text:0x{:08X}; // type:function size:0x{:X} scope:global\n",
-                        f.2, f.0, f.1
+                        "{} = {}:0x{:08X}; // type:function size:0x{:X} scope:global\n",
+                        f.2,
+                        crate::symmatch::code_section(&text, f.0),
+                        f.0,
+                        f.1
                     )
                 })
                 .collect()

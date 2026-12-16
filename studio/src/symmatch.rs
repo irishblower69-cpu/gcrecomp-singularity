@@ -571,6 +571,34 @@ pub fn clean(name: &str) -> String {
     }
 }
 
+/// symbols.txt section of a code address, from the DOL's text sections
+/// (start, size): the first is .init when there are more (as decomp-toolkit
+/// names them).
+pub fn code_section(text: &[(u32, u32)], addr: u32) -> &'static str {
+    match text.first() {
+        Some(&(s, n)) if text.len() > 1 && addr >= s && addr < s + n => ".init",
+        _ => ".text",
+    }
+}
+
+impl Dol {
+    /// Text sections as (start, size).
+    pub fn text_ranges(&self) -> Vec<(u32, u32)> {
+        self.text.iter().map(|t| (t.0, t.2)).collect()
+    }
+}
+
+/// Copy symbols.txt to symbols.txt.bak-<unix time>.
+fn backup_symbols(symbols: &Path) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bak = symbols.with_file_name(format!("symbols.txt.bak-{stamp}"));
+    fs::copy(symbols, &bak).map_err(|e| e.to_string())?;
+    Ok(bak)
+}
+
 /// Apply renames to the game's symbols.txt (backup first). Returns the backup path.
 pub fn apply(symbols: &Path, renames: &[Rename]) -> Result<PathBuf, String> {
     let text = fs::read_to_string(symbols).map_err(|e| format!("{}: {e}", symbols.display()))?;
@@ -891,6 +919,53 @@ fn code_data_symbols(text: &str) -> Vec<(u32, u32)> {
     v
 }
 
+/// symbols.txt without generic `fn_` functions made over data in a code
+/// section (gap filling once made these over the TRK vector table and
+/// `_rom_copy_info`; dtk panics on some): ones that overlap a data object or
+/// other functions, or start on the TRK exception vector table (CodeWarrior's
+/// `gTRKInterruptVectorTable`, copied to 0x80000000 before it runs). Other
+/// labels in code are entry points (`__OSEVStart`, `_savefpr_14`), so a
+/// function there stays. Returns the text and the names removed.
+fn without_data_functions(text: &str) -> (String, Vec<String>) {
+    let objects: Vec<(u32, u32)> = code_data_symbols(text).into_iter().filter(|d| d.1 > 0).collect();
+    let table_starts: HashSet<u32> = text
+        .lines()
+        .filter_map(|l| {
+            let (n, r) = l.split_once(" = ")?;
+            let table = n.trim() == "gTRKInterruptVectorTable" && r.contains("type:label");
+            table.then(|| r.split_once(':').and_then(|(_, x)| x.split(';').next()).and_then(hex))?
+        })
+        .collect();
+    let mut starts: Vec<u32> = parse_symbols_txt(text).iter().map(|s| s.addr).collect();
+    starts.sort();
+    starts.dedup();
+    let mut gone = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    for l in text.split_inclusive('\n') {
+        let fake = l.split_once(" = ").filter(|(n, r)| {
+            n.trim().starts_with("fn_")
+                && r.contains("type:function")
+                && (r.starts_with(".init:") || r.starts_with(".text:"))
+        });
+        if let Some((n, r)) = fake {
+            let a = r.split_once(':').and_then(|(_, x)| x.split(';').next()).and_then(hex);
+            let size = r.split_whitespace().find_map(|w| w.strip_prefix("size:")).and_then(hex).unwrap_or(4).max(4);
+            let overlaps = a.is_some_and(|a| {
+                let e = a + size;
+                table_starts.contains(&a)
+                    || objects.iter().any(|&(d, sz)| a < d + sz && d < e)
+                    || starts[starts.partition_point(|&s| s <= a)..].first().is_some_and(|&s| s < e)
+            });
+            if overlaps {
+                gone.push(n.trim().to_string());
+                continue;
+            }
+        }
+        out.push_str(l);
+    }
+    (out, gone)
+}
+
 /// Gaps with the data symbols taken out: a gap stops where data starts, and
 /// data at its start is skipped (all of it for a label, which has no size).
 fn without_data(gaps: Vec<(u32, u32)>, data: &[(u32, u32)]) -> Vec<(u32, u32)> {
@@ -918,7 +993,7 @@ pub fn fill_gaps(dol: &Dol, symbols: &Path) -> Result<usize, String> {
     let syms = parse_symbols_txt(&text);
     let (_, _, gaps) = coverage(dol, &syms);
     let gaps = without_data(gaps, &code_data_symbols(&text));
-    let init = dol.text.first().map(|t| (t.0, t.0 + t.2));
+    let ranges = dol.text_ranges();
     let mut add = String::new();
     let mut n = 0;
     for (s, mut e) in gaps {
@@ -928,7 +1003,7 @@ pub fn fill_gaps(dol: &Dol, symbols: &Path) -> Result<usize, String> {
         if e <= s {
             continue;
         }
-        let sec = if init.is_some_and(|(a, b)| s >= a && s < b) && dol.text.len() > 1 { ".init" } else { ".text" };
+        let sec = code_section(&ranges, s);
         add += &format!("fn_{s:08X} = {sec}:0x{s:08X}; // type:function size:0x{:X} scope:global\n", e - s);
         n += 1;
     }
@@ -950,6 +1025,15 @@ pub fn fill_gaps(dol: &Dol, symbols: &Path) -> Result<usize, String> {
 pub fn generate(ctx: &crate::jobs::Ctx, root: &Path, g: &Game, dec_out: &Path) -> Result<String, String> {
     let lib_sym = g.dir.join("symbols.txt");
     let dol = Dol::load(&g.dol())?;
+    // Functions an older studio added on top of data crash decomp-toolkit.
+    if let Some(t) = fs::read_to_string(&lib_sym).ok() {
+        let (clean, gone) = without_data_functions(&t);
+        if !gone.is_empty() {
+            backup_symbols(&lib_sym)?;
+            fs::write(&lib_sym, clean).map_err(|e| e.to_string())?;
+            ctx.log(format!("Removed {} functions sitting on data labels (they crash decomp-toolkit): {}", gone.len(), gone.join(", ")));
+        }
+    }
     let before = fs::read_to_string(&lib_sym).map(|t| parse_symbols_txt(&t)).unwrap_or_default();
     let input = crate::ops::Input::from_game(g);
     let o = crate::ops::DecompileOptions { asm: true, c: false, feed_library: false };
@@ -979,15 +1063,18 @@ pub fn generate(ctx: &crate::jobs::Ctx, root: &Path, g: &Game, dec_out: &Path) -
         crate::library::set_symbols(g, &lib_sym, "Decompile (decomp-toolkit)")?;
     }
     let filled = fill_gaps(&dol, &lib_sym)?;
-    let syms = parse_symbols_txt(&fs::read_to_string(&lib_sym).unwrap_or_default());
-    let (cov, code, gaps) = coverage(&dol, &syms);
+    let text = fs::read_to_string(&lib_sym).unwrap_or_default();
+    let syms = parse_symbols_txt(&text);
+    let (cov, code, all_gaps) = coverage(&dol, &syms);
+    let gaps = without_data(all_gaps.clone(), &code_data_symbols(&text));
     let pct = if code > 0 { cov as f64 * 100.0 / code as f64 } else { 0.0 };
     let mut msg = format!(
-        "{}: decomp-toolkit full analysis: {} functions (was {}), {filled} gaps added as functions; code covered {pct:.2}% ({} gaps left).",
+        "{}: decomp-toolkit full analysis: {} functions (was {}), {filled} gaps added as functions; code covered {pct:.2}% ({} gaps of code left, {} data tables).",
         g.id,
         syms.len(),
         before.len(),
-        gaps.len()
+        gaps.len(),
+        all_gaps.len().saturating_sub(gaps.len())
     );
     ctx.log(&msg);
     let (mut r, m) = run_signatures(root, g, false)?;
@@ -1139,6 +1226,33 @@ pub fn cli(root: &Path, dec_out: &Path, games: &[Game], g: &Game, rest: &[&str])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fake_functions_on_data_are_removed() {
+        let text = "gTRKInterruptVectorTable = .init:0x800035E4; // type:label scope:global\n\
+                    _rom_copy_info = .init:0x8000561C; // type:object size:0x84 scope:global\n\
+                    __start = .init:0x80003154; // type:function size:0x10\n\
+                    fn_800035E4 = .init:0x800035E4; // type:function size:0x1F34 scope:global\n\
+                    fn_800036E4 = .init:0x800036E4; // type:function size:0x100\n\
+                    gTRKInterruptVectorTableEnd = .init:0x80005518; // type:label scope:global\n\
+                    fn_80005518 = .init:0x80005518; // type:function size:0x104\n\
+                    fn_80005620 = .init:0x80005620; // type:function size:0x9C scope:global\n\
+                    fn_800056C0 = .init:0x800056C0; // type:function size:0x10\n";
+        let (clean, gone) = without_data_functions(text);
+        assert_eq!(gone, vec!["fn_800035E4", "fn_80005620"]);
+        assert!(clean.contains("__start") && clean.contains("fn_800056C0") && clean.contains("gTRKInterruptVectorTable"));
+        // A real function starting at a table's end label stays.
+        assert!(clean.contains("fn_80005518 = ") && clean.contains("fn_800036E4 = "));
+        // Alone (nothing inside it), the function over the table still goes;
+        // functions at other labels stay.
+        let (_, gone) = without_data_functions(
+            "gTRKInterruptVectorTable = .init:0x800035E4; // type:label scope:global\n\
+             fn_800035E4 = .init:0x800035E4; // type:function size:0x1F34 scope:global\n\
+             __OSEVStart = .text:0x800A3190; // type:label scope:global\n\
+             fn_800A3190 = .text:0x800A3190; // type:function size:0x9C\n",
+        );
+        assert_eq!(gone, vec!["fn_800035E4"]);
+    }
 
     #[test]
     fn gaps_skip_data_in_code_sections() {
