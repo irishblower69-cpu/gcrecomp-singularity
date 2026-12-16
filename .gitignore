@@ -47,11 +47,10 @@ dist/output/
 dist/DEPENDENCIES.txt
 
 # Game data never goes in the repo: each user's own library, projects and
-# builds stay on their PC (symbols, splits, patches, box art, discs).
+# builds stay on their PC (symbols, splits, patches, discs).
 dist/library/
 dist/projects/
 dist/game-builds/
 library/
 projects/
 game-builds/
-launcher/assets/
