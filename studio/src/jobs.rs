@@ -271,6 +271,13 @@ fn failure_reason(lines: &[String]) -> String {
         let x = l.to_lowercase();
         x.contains("error") || x.contains("panicked") || x.contains("fatal") || x.contains("failed") || x.contains("exceeds")
     };
+    // decomp-toolkit (anyhow) puts the reason on the line after "Caused by:".
+    let caused: Vec<&String> = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i > 0 && lines[i - 1].trim_end().ends_with("Caused by:"))
+        .map(|(_, l)| l)
+        .collect();
     let mut pick: Vec<&String> = lines.iter().filter(|l| key(l)).collect();
     // A panic's message is on the line after "panicked at".
     if let Some(i) = lines.iter().position(|l| l.contains("panicked at")) {
@@ -278,6 +285,11 @@ fn failure_reason(lines: &[String]) -> String {
             if !pick.contains(&n) {
                 pick.push(n);
             }
+        }
+    }
+    for c in caused {
+        if !pick.contains(&c) {
+            pick.push(c);
         }
     }
     if pick.is_empty() {

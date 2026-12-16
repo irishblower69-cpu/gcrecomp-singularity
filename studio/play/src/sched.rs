@@ -271,29 +271,40 @@ fn idle(ctx: &mut CpuContext, mem: &mut MemoryManager) {
 }
 
 /// After interrupts: switch to a higher-priority thread they woke.
+///
+/// The request is kept until a switch is allowed: a handler that turns
+/// interrupts back on (a retrace callback calling OSRestoreInterrupts) reaches
+/// here inside the interrupt, and dropping the request then left the woken
+/// thread ready but never run (nothing wakes it again: it no longer waits).
 pub fn preempt_point(ctx: &mut CpuContext, mem: &mut MemoryManager) {
-    if !NEED_RESCHED.swap(false, Ordering::Relaxed) || crate::irq::in_irq() {
+    if crate::irq::in_irq() || !NEED_RESCHED.load(Ordering::Relaxed) {
         return;
     }
-    maybe_preempt(ctx, mem);
+    NEED_RESCHED.store(false, Ordering::Relaxed);
+    if !maybe_preempt(ctx, mem) {
+        // Scheduler disabled, or not the running thread: ask again later.
+        NEED_RESCHED.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Let a ready thread with a higher priority than the running one take over.
-fn maybe_preempt(ctx: &mut CpuContext, mem: &mut MemoryManager) {
+/// False when switching isn't allowed now (OSDisableScheduler, or the caller
+/// isn't the running thread); true when it was decided (switched or not).
+fn maybe_preempt(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
     let mut g = lock();
     let s = ensure(&mut g, mem);
     let my = me();
     if s.disabled > 0 || s.current != my {
-        return;
+        return false;
     }
-    let Some(next) = s.pick() else { return };
+    let Some(next) = s.pick() else { return true };
     if next == my {
-        return;
+        return true;
     }
     let my_prio = s.find(my).map_or(i32::MAX, |t| t.prio);
     let next_prio = s.find(next).map_or(i32::MAX, |t| t.prio);
     if next_prio >= my_prio {
-        return;
+        return true;
     }
     // Preempted: back to the front of its priority's ready queue.
     if let Some(t) = s.find(my) {
@@ -304,6 +315,7 @@ fn maybe_preempt(ctx: &mut CpuContext, mem: &mut MemoryManager) {
     }
     drop(g);
     reschedule(ctx, mem);
+    true
 }
 
 /// Wake every thread sleeping on `queue`. Returns true if any woke.
@@ -486,8 +498,8 @@ fn os_resume_thread(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
     ctx.gpr[3] = prev as u32;
     if crate::irq::in_irq() {
         NEED_RESCHED.store(true, Ordering::Relaxed);
-    } else {
-        maybe_preempt(ctx, mem);
+    } else if !maybe_preempt(ctx, mem) {
+        NEED_RESCHED.store(true, Ordering::Relaxed);
     }
     true
 }
@@ -548,8 +560,8 @@ fn os_wakeup_thread(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
     if wake(mem, ctx.gpr[3]) {
         if crate::irq::in_irq() {
             NEED_RESCHED.store(true, Ordering::Relaxed);
-        } else {
-            maybe_preempt(ctx, mem);
+        } else if !maybe_preempt(ctx, mem) {
+            NEED_RESCHED.store(true, Ordering::Relaxed);
         }
     }
     true
@@ -684,8 +696,15 @@ fn os_disable_scheduler(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
 fn os_enable_scheduler(ctx: &mut CpuContext, mem: &mut MemoryManager) -> bool {
     let mut g = lock();
     let s = ensure(&mut g, mem);
-    ctx.gpr[3] = s.disabled as u32;
+    let prev = s.disabled;
     s.disabled -= 1;
+    let enabled = s.disabled <= 0;
+    drop(g);
+    // A switch held back while the scheduler was off happens now.
+    if enabled && !crate::irq::in_irq() {
+        preempt_point(ctx, mem);
+    }
+    ctx.gpr[3] = prev as u32;
     true
 }
 

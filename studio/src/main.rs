@@ -29,6 +29,7 @@ mod relmatch_ui;
 mod relrefs;
 mod source;
 mod symaccurate;
+mod symfix;
 mod symmatch;
 mod tools;
 mod toolsrun;

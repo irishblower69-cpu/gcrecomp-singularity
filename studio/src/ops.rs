@@ -262,13 +262,34 @@ pub fn decompile(
         fs::write(cfg_dir.join("config.yml"), yml).map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(proj.join("build").join(id));
         ctx.progress(0.0, "decomp-toolkit: analyzing and splitting");
-        ctx.run(
-            Command::new(&dtk)
-                .args(["dol", "split"])
-                .arg(format!("config/{id}/config.yml"))
-                .arg(format!("build/{id}"))
-                .current_dir(&proj),
-        )?;
+        // decomp-toolkit stops at the first pair of overlapping symbols.
+        if symbols.is_file() {
+            let fixed = crate::symfix::fix_overlaps(&symbols)?;
+            if !fixed.is_empty() {
+                ctx.log(format!("Overlapping symbols fixed for decomp-toolkit ({}): {}", fixed.len(), fixed.join("; ")));
+            }
+        }
+        let mut dropped = 0;
+        loop {
+            let r = ctx.run(
+                Command::new(&dtk)
+                    .args(["dol", "split"])
+                    .arg(format!("config/{id}/config.yml"))
+                    .arg(format!("build/{id}"))
+                    .current_dir(&proj),
+            );
+            let Err(e) = r else { break };
+            // An overlap with a symbol dtk names itself (SDK objects such as
+            // LastResetEnd): drop our generic name there and run again.
+            let gone = match crate::symfix::overlap_names(&e) {
+                Some((a, b)) if dropped < 100 && symbols.is_file() => crate::symfix::drop_generic(&symbols, &a, &b)?,
+                _ => None,
+            };
+            let Some(n) = gone else { return Err(e) };
+            dropped += 1;
+            ctx.log(format!("decomp-toolkit: {n} overlapped a symbol it found itself; dropped it, running again"));
+            let _ = fs::remove_dir_all(proj.join("build").join(id));
+        }
         let asm = proj.join("build").join(id).join("asm");
         let n = count_ext(&asm, "s");
         let funcs = fs::read_to_string(&symbols)
