@@ -54,3 +54,6 @@ dist/game-builds/
 library/
 projects/
 game-builds/
+
+# Game banners (opening.bnr) are copyrighted: they stay on this PC only.
+launcher/assets/banners/
