@@ -42,13 +42,15 @@ pub fn ensure(ctx: &Ctx, root: &Path, custom: &str) -> Result<PathBuf, String> {
     let custom = custom.trim();
     if !custom.is_empty() {
         let p = PathBuf::from(custom);
-        return if is_source_tree(&p) {
-            Ok(p)
-        } else {
-            Err(format!(
-                "{custom} is not a GCRecomp source folder (no game/Cargo.toml)"
-            ))
-        };
+        if is_source_tree(&p) {
+            return Ok(p);
+        }
+        // Another kind of folder (say NWiiRecomp's) set by mistake: build
+        // with the studio's own copy rather than stop.
+        ctx.log(format!(
+            "warning: {custom} (Settings > GCRecomp source) is not a GCRecomp source folder \
+             (no game/Cargo.toml): using the studio's own copy. Clear that setting to stop this warning."
+        ));
     }
     let dir = root.join("source");
     // Content hash, so any change to the embedded source re-unpacks it.
