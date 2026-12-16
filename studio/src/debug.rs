@@ -1632,6 +1632,10 @@ pub struct UnitProgress {
     pub pass: usize,
     pub warn: usize,
     pub fail: usize,
+    /// Translated to Rust (as on the Debug page).
+    pub recompiled: usize,
+    /// Replaced by the runtime (HLE).
+    pub hle: usize,
 }
 
 impl UnitProgress {
@@ -1639,11 +1643,22 @@ impl UnitProgress {
         self.pass + self.warn + self.fail
     }
 
+    /// Functions without code: missing, stubs, or called but unknown.
+    pub fn no_code(&self) -> usize {
+        self.total.saturating_sub(self.recompiled + self.hle)
+    }
+
+    /// Whether this was saved by a studio that counts recompiled functions.
+    pub fn has_code_counts(&self) -> bool {
+        self.recompiled + self.hle > 0 || self.total == 0
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "name": self.name, "total": self.total, "found": self.found,
             "unmatched": self.unmatched, "unfound": self.unfound,
             "pass": self.pass, "warn": self.warn, "fail": self.fail,
+            "recompiled": self.recompiled, "hle": self.hle,
         })
     }
 
@@ -1658,6 +1673,8 @@ impl UnitProgress {
             pass: n("pass"),
             warn: n("warn"),
             fail: n("fail"),
+            recompiled: n("recompiled"),
+            hle: n("hle"),
         }
     }
 }
@@ -1837,9 +1854,17 @@ impl Analysis {
                 Verdict::Fail
             };
             verdicts.insert(r.addr, verdict);
+            let status = r.func.map(|i| self.funcs[i].status);
+            // A function the running game called without code counts as missing.
+            let called_missing = r.category == Category::Unfound;
             let u = by_name.entry(unit.clone()).or_insert_with(|| UnitProgress { name: unit, ..Default::default() });
             for x in [&mut overall, u] {
                 x.total += 1;
+                match status {
+                    Some(Status::Recompiled) if !called_missing => x.recompiled += 1,
+                    Some(Status::Hle) if !called_missing => x.hle += 1,
+                    _ => {}
+                }
                 match r.category {
                     Category::Found => x.found += 1,
                     Category::Unmatched => x.unmatched += 1,
@@ -1893,7 +1918,7 @@ impl Progress {
             "time": self.time,
             "pieces_from": if self.from_splits { "splits.txt" } else { "function names" },
             "overall": self.overall.to_json(),
-            "history": self.history.iter().map(|(t, u)| json!({"time": t, "found": u.found, "total": u.total, "pass": u.pass})).collect::<Vec<_>>(),
+            "history": self.history.iter().map(|(t, u)| json!({"time": t, "found": u.found, "recompiled": u.recompiled, "hle": u.hle, "total": u.total, "pass": u.pass})).collect::<Vec<_>>(),
         });
         if !self.rels.is_empty() {
             let o = self.rels_overall();

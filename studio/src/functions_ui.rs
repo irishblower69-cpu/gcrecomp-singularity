@@ -378,6 +378,57 @@ impl App {
 
 /// A bar split into found (green), unmatched (amber) and unfound (red), with
 /// a thin strip under it for tested functions: pass / warn / fail.
+const HLE: Color32 = Color32::from_rgb(150, 130, 240);
+
+/// Recompiled (green), replaced by the runtime (purple) and without code (red)
+/// out of every function, like the Debug page; the thin strip under it is the
+/// tests (pass / warn / fail).
+fn code_bar(ui: &mut egui::Ui, u: &debug::UnitProgress, width: f32, height: f32) -> egui::Response {
+    if !u.has_code_counts() {
+        // Saved by an older studio: only names were counted.
+        return progress_bar(ui, u, width, height);
+    }
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height + 5.0), egui::Sense::hover());
+    let p = ui.painter();
+    let top = egui::Rect::from_min_size(rect.min, egui::vec2(width, height));
+    p.rect_filled(top, 3.0, Color32::from_gray(45));
+    let total = u.total.max(1) as f32;
+    let mut x = top.min.x;
+    for (n, c) in [(u.recompiled, OK), (u.hle, HLE), (u.no_code(), BAD)] {
+        let w = width * n as f32 / total;
+        if w > 0.0 {
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, top.min.y), egui::vec2(w, height)), 0.0, c);
+        }
+        x += w;
+    }
+    let pct = 100.0 * u.recompiled as f32 / total;
+    p.text(
+        top.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("{pct:.1}% recompiled  ({}/{})", u.recompiled, u.total),
+        egui::FontId::proportional((height - 3.0).clamp(10.0, 14.0)),
+        Color32::BLACK,
+    );
+    test_strip(ui, u, rect, top, width);
+    resp
+}
+
+fn test_strip(ui: &egui::Ui, u: &debug::UnitProgress, rect: egui::Rect, top: egui::Rect, width: f32) {
+    let p = ui.painter();
+    let total = u.total.max(1) as f32;
+    let strip = egui::Rect::from_min_size(egui::pos2(rect.min.x, top.max.y + 2.0), egui::vec2(width, 3.0));
+    p.rect_filled(strip, 0.0, Color32::from_gray(45));
+    let mut x = strip.min.x;
+    for (n, c) in [(u.pass, OK), (u.warn, WARN), (u.fail, BAD)] {
+        let w = width * n as f32 / total;
+        if w > 0.0 {
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, strip.min.y), egui::vec2(w, 3.0)), 0.0, c);
+        }
+        x += w;
+    }
+}
+
+/// Functions with real names (found) / code without a name / no code.
 fn progress_bar(ui: &mut egui::Ui, u: &debug::UnitProgress, width: f32, height: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height + 5.0), egui::Sense::hover());
     let p = ui.painter();
@@ -661,10 +712,13 @@ impl App {
                     let p = an.update_progress()?;
                     let o = &p.overall;
                     c.log(format!(
-                        "found {}/{} ({:.1}%), unmatched {}, unfound {}; tests: {} pass, {} warn, {} fail",
-                        o.found,
+                        "recompiled {}/{} ({:.1}%), hle {}, missing {}; named {}, unmatched {}, unfound {}; tests: {} pass, {} warn, {} fail",
+                        o.recompiled,
                         o.total,
-                        100.0 * o.found as f32 / o.total.max(1) as f32,
+                        100.0 * o.recompiled as f32 / o.total.max(1) as f32,
+                        o.hle,
+                        o.no_code(),
+                        o.found,
                         o.unmatched,
                         o.unfound,
                         o.pass,
@@ -682,11 +736,15 @@ impl App {
         let o = &p.overall;
         ui.label(RichText::new(format!("{}  {}", a.paths.id, a.paths.title)).size(16.0).strong());
         let full = ui.available_width().min(900.0);
-        progress_bar(ui, o, full, 22.0);
+        ui.label(RichText::new("Recompiled: functions with generated code").strong());
+        code_bar(ui, o, full, 22.0);
+        if !o.has_code_counts() {
+            ui.label(RichText::new("Saved by an older studio (names only): press Update progress to count recompiled functions.").color(WARN));
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("found {}", o.found)).color(OK));
-            ui.label(RichText::new(format!("unmatched {}", o.unmatched)).color(WARN));
-            ui.label(RichText::new(format!("unfound {}", o.unfound)).color(BAD));
+            ui.label(RichText::new(format!("recompiled {}", o.recompiled)).color(OK));
+            ui.label(RichText::new(format!("hle {}", o.hle)).color(HLE)).on_hover_text("Replaced by the runtime's own code when the game runs");
+            ui.label(RichText::new(format!("missing {}", o.no_code())).color(BAD)).on_hover_text("No generated code (never found, a failed translation, or called by the game but not recompiled)");
             ui.label(RichText::new("|").color(DIM));
             ui.label(RichText::new(format!(
                 "tested {}: {} pass, {} warn, {} fail",
@@ -695,6 +753,15 @@ impl App {
                 o.warn,
                 o.fail
             )));
+        });
+        // Names.
+        ui.add_space(6.0);
+        ui.label(RichText::new("Named: functions with real symbol names").strong());
+        progress_bar(ui, o, full, 18.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("named {}", o.found)).color(OK));
+            ui.label(RichText::new(format!("no name {}", o.unmatched)).color(WARN)).on_hover_text("Has code but only a generic fn_XXXXXXXX name: Symbols tab matchers can name them");
+            ui.label(RichText::new(format!("no code {}", o.unfound)).color(BAD));
         });
         // Change since the update before.
         if p.history.len() >= 2 {
@@ -705,8 +772,9 @@ impl App {
             };
             ui.label(
                 RichText::new(format!(
-                    "Since the update {}: found {}, unmatched {}, unfound {}, passing tests {}, failing tests {}",
+                    "Since the update {}: recompiled {}, named {}, unmatched {}, unfound {}, passing tests {}, failing tests {}",
                     when(*t0),
+                    d(o.recompiled, prev.recompiled),
                     d(o.found, prev.found),
                     d(o.unmatched, prev.unmatched),
                     d(o.unfound, prev.unfound),
@@ -715,8 +783,14 @@ impl App {
                 ))
                 .color(DIM),
             );
-            // Found % over the updates.
-            let pts: Vec<f32> = p.history.iter().map(|(_, u)| u.found as f32 / u.total.max(1) as f32).collect();
+            // Recompiled % over the updates (older updates only counted names).
+            let pts: Vec<f32> = p
+                .history
+                .iter()
+                .filter(|(_, u)| u.has_code_counts())
+                .map(|(_, u)| u.recompiled as f32 / u.total.max(1) as f32)
+                .collect();
+            let pts = if pts.len() >= 2 { pts } else { vec![pts.first().copied().unwrap_or(0.0); 2] };
             let (rect, _) = ui.allocate_exact_size(egui::vec2(full.min(420.0), 40.0), egui::Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(rect, 3.0, Color32::from_gray(30));
@@ -727,7 +801,7 @@ impl App {
                 .map(|(i, v)| egui::pos2(rect.min.x + rect.width() * i as f32 / n as f32, rect.max.y - 3.0 - (rect.height() - 6.0) * v))
                 .collect();
             painter.add(egui::Shape::line(line, egui::Stroke::new(2.0_f32, OK)));
-            painter.text(rect.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("found %, last {} updates", pts.len()), egui::FontId::proportional(10.0), DIM);
+            painter.text(rect.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("recompiled %, last {} updates", pts.len()), egui::FontId::proportional(10.0), DIM);
         }
 
         // REL modules: how many of their functions have real names (Modules page).
@@ -768,7 +842,7 @@ impl App {
             .units
             .iter()
             .filter(|u| q.is_empty() || u.name.to_lowercase().contains(&q))
-            .filter(|u| !self.fx.unfinished_only || u.found < u.total || u.pass < u.total)
+            .filter(|u| !self.fx.unfinished_only || u.no_code() > 0 || u.found < u.total || u.pass < u.total)
             .collect();
         let mut open: Option<String> = None;
         let name_w = 300.0;
@@ -786,16 +860,17 @@ impl App {
                         if r.clicked() {
                             open = Some(u.name.clone());
                         }
-                        progress_bar(ui, u, bar_w, 15.0).on_hover_text(format!(
-                            "found {} / unmatched {} / unfound {} of {}\ntests: {} pass, {} warn, {} fail",
-                            u.found, u.unmatched, u.unfound, u.total, u.pass, u.warn, u.fail
+                        code_bar(ui, u, bar_w, 15.0).on_hover_text(format!(
+                            "recompiled {} / hle {} / missing {} of {}\nnamed {}, no name {}\ntests: {} pass, {} warn, {} fail",
+                            u.recompiled, u.hle, u.no_code(), u.total, u.found, u.unmatched, u.pass, u.warn, u.fail
                         ));
-                        let status = if u.found == u.total && u.fail == 0 {
+                        let left = if u.has_code_counts() { u.no_code() } else { u.total - u.found };
+                        let status = if left == 0 && u.fail == 0 {
                             RichText::new("complete").color(OK)
                         } else if u.fail > 0 {
                             RichText::new(format!("{} failing", u.fail)).color(BAD)
                         } else {
-                            RichText::new(format!("{} left", u.total - u.found)).color(WARN)
+                            RichText::new(format!("{left} left")).color(WARN)
                         };
                         ui.label(status.small());
                     });
