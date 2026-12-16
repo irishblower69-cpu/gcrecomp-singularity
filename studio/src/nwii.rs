@@ -121,6 +121,28 @@ fn slash(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
+/// The studio's changes to NWiiRecomp, applied after cloning (and again to an
+/// existing copy): an `hle_skip` list in config.toml (see vsync_thread_game)
+/// and GCC byte-swap builtins mapped for MSVC in the runtime header.
+const PATCH: &str = include_str!("nwiirecomp.patch");
+
+/// Apply PATCH to the NWiiRecomp sources unless it already is.
+fn apply_patch(ctx: &Ctx, git: &Path, h: &Path, src: &Path) -> Result<(), String> {
+    let file = h.join("studio.patch");
+    fs::write(&file, PATCH).map_err(|e| e.to_string())?;
+    let git_apply = |extra: &[&str]| {
+        let mut c = Command::new(git);
+        c.current_dir(src).args(["apply", "--ignore-whitespace"]).args(extra).arg(&file);
+        c
+    };
+    let applied = git_apply(&["--check", "--reverse"]).output().is_ok_and(|o| o.status.success());
+    if applied {
+        return Ok(());
+    }
+    ctx.log("Applying the studio's NWiiRecomp changes (hle_skip; MSVC byte-swap builtins)");
+    ctx.run(&mut git_apply(&[]))
+}
+
 /// Download (git clone) and build NWiiRecomp into tools\nwiirecomp.
 pub fn setup(ctx: &Ctx, root: &Path) -> Result<String, String> {
     let h = home(root);
@@ -129,12 +151,13 @@ pub fn setup(ctx: &Ctx, root: &Path) -> Result<String, String> {
     if tools::find(root, "msvc").is_none() {
         return Err("Visual Studio Build Tools (C++) are needed to build NWiiRecomp".into());
     }
+    let git = tools::find(root, "git").ok_or("Git is needed to download NWiiRecomp")?;
     if !src.join("CMakeLists.txt").is_file() {
-        let git = tools::find(root, "git").ok_or("Git is needed to download NWiiRecomp")?;
         fs::create_dir_all(&h).map_err(|e| e.to_string())?;
         ctx.progress(0.0, "Downloading NWiiRecomp");
-        ctx.run(Command::new(git).args(["clone", "--depth", "1", REPO]).arg(&src))?;
+        ctx.run(Command::new(&git).args(["clone", "--depth", "1", REPO]).arg(&src))?;
     }
+    apply_patch(ctx, &git, &h, &src)?;
     fs::create_dir_all(h.join("wrapper")).map_err(|e| e.to_string())?;
     fs::write(h.join("wrapper/CMakeLists.txt"), WRAPPER).map_err(|e| e.to_string())?;
     ctx.progress(0.0, "Configuring NWiiRecomp (downloads SDL2, tomlplusplus, glad once)");
@@ -220,6 +243,36 @@ pub struct ConfigPaths<'a> {
     pub sigdb: Option<&'a Path>,
 }
 
+/// Games whose vsync thread loops on VIWaitForRetrace (Sonic Adventure 2:
+/// Battle, every region: CRI's ADX server threads). NWiiRecomp's built-in
+/// VIWaitForRetrace returns at once, so that thread spins, floods VI interrupts
+/// and nothing else runs; these games get the game's own VIWaitForRetrace (it
+/// sleeps the thread until the retrace) and the OS's reschedule after each
+/// interrupt (NWII_RESCHED), so threads it wakes - the ADX server - run.
+fn vsync_thread_game(id: &str) -> bool {
+    id.starts_with("GSN")
+}
+
+/// `__OSReschedule`'s address out of NWiiRecomp's sdk_symbols.csv
+/// (`"__OSReschedule",800EBF68,48`).
+fn os_reschedule(sdk_csv: &str) -> Option<u32> {
+    sdk_csv.lines().find_map(|l| {
+        let mut f = l.split(',');
+        (f.next()?.trim_matches('"') == "__OSReschedule")
+            .then(|| u32::from_str_radix(f.next()?.trim(), 16).ok())
+            .flatten()
+    })
+}
+
+/// run.bat: starts the game exe with the game folder and config.toml.
+fn run_bat(exe_name: &str, game: &Path, resched: Option<u32>) -> String {
+    let env = resched.map(|a| format!("set NWII_RESCHED={a:08X}\r\n")).unwrap_or_default();
+    format!(
+        "@echo off\r\nrem {CREDIT}\r\ncd /d \"%~dp0\"\r\n{env}\"build\\Release\\{exe_name}.exe\" \"{}\" \"%~dp0config.toml\"\r\n",
+        game.display()
+    )
+}
+
 /// config.toml: the recompiler's keys (top level) and the runtime's tables.
 pub fn config_toml(input: &Input, p: &ConfigPaths) -> String {
     let opt = |o: Option<&Path>| toml_str(&o.map(|p| p.display().to_string()).unwrap_or_default());
@@ -234,6 +287,7 @@ pub fn config_toml(input: &Input, p: &ConfigPaths) -> String {
          sdk_sigdb = {sigdb}\n\
          split_output = true\n\
          instructions_per_file = 20000\n\
+         {skip}\
          \n\
          [system]\n\
          platform = \"GameCube\"\n\
@@ -255,6 +309,7 @@ pub fn config_toml(input: &Input, p: &ConfigPaths) -> String {
         symbols = opt(p.symbols),
         sigdb = opt(p.sigdb),
         gid = toml_str(&input.id),
+        skip = if vsync_thread_game(&input.id) { "hle_skip = [\"VIWaitForRetrace\"]\n" } else { "" },
     )
 }
 
@@ -403,14 +458,24 @@ pub fn recompile(
     let _ = fs::remove_dir_all(&old);
     let name = project_name(&input.id);
     let game_exe = dir.join("build/Release").join(format!("{name}.exe"));
-    fs::write(
-        dir.join("run.bat"),
-        format!(
-            "@echo off\r\nrem {CREDIT}\r\ncd /d \"%~dp0\"\r\n\"build\\Release\\{name}.exe\" \"{}\" \"%~dp0config.toml\"\r\n",
-            game.display()
-        ),
-    )
-    .map_err(|e| e.to_string())?;
+    if vsync_thread_game(&input.id)
+        && !fs::read_to_string(home(root).join("src/nWiiRecomp/src/main.cpp")).is_ok_and(|t| t.contains("hle_skip"))
+    {
+        ctx.log("Warning: this NWiiRecomp doesn't know hle_skip; press \"Set up NWiiRecomp\" again to update it");
+    }
+    let resched = if vsync_thread_game(&input.id) {
+        let a = os_reschedule(&fs::read_to_string(export.join("sdk_symbols.csv")).unwrap_or_default());
+        match a {
+            Some(a) => ctx.log(format!(
+                "Vsync-thread game: its own VIWaitForRetrace, and the OS reschedules after interrupts (__OSReschedule 0x{a:08X})"
+            )),
+            None => ctx.log("Warning: vsync-thread game, but __OSReschedule wasn't found; it may hang at the first loading screen"),
+        }
+        a
+    } else {
+        None
+    };
+    fs::write(dir.join("run.bat"), run_bat(&name, &game, resched)).map_err(|e| e.to_string())?;
     if !build {
         return Ok(format!("{} recompiled with NWiiRecomp to {}", input.id, export.display()));
     }
@@ -544,6 +609,17 @@ fn build_export(ctx: &Ctx, root: &Path, dir: &Path, name: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vsync_thread_games_get_their_own_retrace_wait() {
+        assert!(vsync_thread_game("GSNE8P") && vsync_thread_game("GSNP8P") && !vsync_thread_game("GP7P01"));
+        let csv = "Name,Location,Size\n\"OSResumeThread\",800E9850,648\n\"__OSReschedule\",800EBF68,48\n";
+        assert_eq!(os_reschedule(csv), Some(0x800EBF68));
+        assert_eq!(os_reschedule("Name,Location,Size\n"), None);
+        let bat = run_bat("GSNE8P", Path::new(r"C:\lib\GSNE8P"), Some(0x800EBF68));
+        assert!(bat.contains("set NWII_RESCHED=800EBF68\r\n\"build\\Release\\GSNE8P.exe\" \"C:\\lib\\GSNE8P\""));
+        assert!(!run_bat("X", Path::new("g"), None).contains("NWII_RESCHED"));
+    }
 
     #[test]
     fn msvc_gets_builtins_only_where_used() {

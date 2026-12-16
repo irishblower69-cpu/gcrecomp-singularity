@@ -1,0 +1,85 @@
+diff --git a/nWiiRecomp/include/recompiler/recompiler.h b/nWiiRecomp/include/recompiler/recompiler.h
+index 85aa5ee..a1826d5 100644
+--- a/nWiiRecomp/include/recompiler/recompiler.h
++++ b/nWiiRecomp/include/recompiler/recompiler.h
+@@ -21,6 +21,9 @@ struct RecompilerConfig {
+     
+ 
+     std::map<uint32_t, std::string> hle_hooks;
++    // Built-in HLE handlers this game must not use (its own code runs instead),
++    // e.g. hle_skip = ["VIWaitForRetrace"] for a game with a vsync thread.
++    std::vector<std::string> hle_skip;
+ 
+     
+ 
+diff --git a/nWiiRecomp/src/main.cpp b/nWiiRecomp/src/main.cpp
+index 82fb959..985a44f 100644
+--- a/nWiiRecomp/src/main.cpp
++++ b/nWiiRecomp/src/main.cpp
+@@ -35,6 +35,12 @@ int main(int argc, char** argv) {
+             std::cout << "Loaded " << config.hle_hooks.size() << " HLE hooks from config.\n";
+         }
+ 
++        if (auto arr = tbl["hle_skip"].as_array()) {
++            for (auto& node : *arr)
++                if (auto s = node.value<std::string>()) config.hle_skip.push_back(*s);
++            std::cout << "Skipping " << config.hle_skip.size() << " built-in HLE handler(s).\n";
++        }
++
+         
+         if (auto arr = tbl["rel_aot"].as_array()) {
+             for (auto& node : *arr) {
+diff --git a/nWiiRecomp/src/recompiler.cpp b/nWiiRecomp/src/recompiler.cpp
+index b8946e0..b7b0c0c 100644
+--- a/nWiiRecomp/src/recompiler.cpp
++++ b/nWiiRecomp/src/recompiler.cpp
+@@ -11,10 +11,20 @@
+ namespace nwii {
+ namespace recomp {
+ 
++static std::unordered_set<std::string> &hle_skipped();
++
+ Recompiler::Recompiler(const analyzer::Analyzer &analyzer,
+                        const SymbolTable *symbols,
+                        const RecompilerConfig &config)
+-    : analyzer_(analyzer), symbols_(symbols), config_(config) {}
++    : analyzer_(analyzer), symbols_(symbols), config_(config) {
++  hle_skipped().clear();
++  hle_skipped().insert(config.hle_skip.begin(), config.hle_skip.end());
++}
++
++static std::unordered_set<std::string> &hle_skipped() {
++  static std::unordered_set<std::string> s;
++  return s;
++}
+ 
+ static const std::unordered_set<std::string> &hle_handlers() {
+   // Native handlers that actually exist in nWiiRuntime. Binding is by symbol
+@@ -77,7 +87,8 @@ static std::string bare_symbol(const std::string &name) {
+ }
+ 
+ static bool is_hle_function(const std::string &name) {
+-  return hle_handlers().count(bare_symbol(name)) != 0;
++  const std::string bare = bare_symbol(name);
++  return hle_handlers().count(bare) != 0 && hle_skipped().count(bare) == 0;
+ }
+ 
+ 
+diff --git a/nWiiRuntime/include/runtime/cpu_context.h b/nWiiRuntime/include/runtime/cpu_context.h
+index 4b70890..a0ce789 100644
+--- a/nWiiRuntime/include/runtime/cpu_context.h
++++ b/nWiiRuntime/include/runtime/cpu_context.h
+@@ -1,4 +1,13 @@
+ #pragma once
++// GCRecomp Studio: GCC byte-swap builtins (used by generated code) for MSVC.
++#if defined(_MSC_VER) && !defined(__clang__)
++#include <stdlib.h>
++#ifndef __builtin_bswap32
++#define __builtin_bswap16 _byteswap_ushort
++#define __builtin_bswap32 _byteswap_ulong
++#define __builtin_bswap64 _byteswap_uint64
++#endif
++#endif
+ #include <array>
+ #include <cmath>
+ #include <chrono>
