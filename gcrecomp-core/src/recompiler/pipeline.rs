@@ -888,41 +888,54 @@ impl RecompilationPipeline {
     /// extra functions a decompile found, `c\new_functions.txt`).
     pub fn symbol_function_discovery(path: &str) -> Option<GhidraAnalysis> {
         use crate::recompiler::ghidra::FunctionInfo;
-        let text: String = path
-            .split(';')
-            .filter(|p| !p.trim().is_empty())
-            .filter_map(|p| std::fs::read_to_string(p.trim()).ok())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if text.is_empty() {
-            return None;
-        }
         let mut functions: Vec<FunctionInfo> = Vec::new();
-        for line in text.lines() {
-            if !line.contains("type:function") {
-                continue;
-            }
-            let Some((name, rest)) = line.split_once(" = ") else {
+        let mut any = false;
+        for (i, file) in path.split(';').filter(|p| !p.trim().is_empty()).enumerate() {
+            let Ok(text) = std::fs::read_to_string(file.trim()) else {
                 continue;
             };
-            let addr = rest
-                .split_once(":0x")
-                .and_then(|(_, a)| u32::from_str_radix(a.split(';').next()?.trim(), 16).ok());
-            let size = rest
-                .split_once("size:0x")
-                .and_then(|(_, sz)| u32::from_str_radix(sz.split_whitespace().next()?, 16).ok());
-            if let (Some(address), Some(size)) = (addr, size) {
-                functions.push(FunctionInfo {
-                    address,
-                    name: name.trim().to_string(),
-                    size,
-                    calling_convention: "default".to_string(),
-                    parameters: vec![],
-                    return_type: None,
-                    local_variables: vec![],
-                    basic_blocks: vec![],
-                });
+            any = true;
+            // The extra files only add functions where the first has none: an
+            // entry inside a function it already lists is part of that function.
+            let mut ranges: Vec<(u32, u32)> = if i > 0 {
+                functions.iter().map(|f| (f.address, f.address.wrapping_add(f.size))).collect()
+            } else {
+                Vec::new()
+            };
+            ranges.sort_unstable();
+            for line in text.lines() {
+                if !line.contains("type:function") {
+                    continue;
+                }
+                let Some((name, rest)) = line.split_once(" = ") else {
+                    continue;
+                };
+                let addr = rest
+                    .split_once(":0x")
+                    .and_then(|(_, a)| u32::from_str_radix(a.split(';').next()?.trim(), 16).ok());
+                let size = rest
+                    .split_once("size:0x")
+                    .and_then(|(_, sz)| u32::from_str_radix(sz.split_whitespace().next()?, 16).ok());
+                if let (Some(address), Some(size)) = (addr, size) {
+                    let k = ranges.partition_point(|r| r.0 <= address);
+                    if k > 0 && address < ranges[k - 1].1 {
+                        continue;
+                    }
+                    functions.push(FunctionInfo {
+                        address,
+                        name: name.trim().to_string(),
+                        size,
+                        calling_convention: "default".to_string(),
+                        parameters: vec![],
+                        return_type: None,
+                        local_variables: vec![],
+                        basic_blocks: vec![],
+                    });
+                }
             }
+        }
+        if !any {
+            return None;
         }
         if functions.is_empty() {
             return None;
@@ -1267,6 +1280,25 @@ mod tests {
         assert_eq!(RecompilationPipeline::drop_data_branch_stubs(&mut a, &dol), 1);
         let left: Vec<u32> = a.functions.iter().map(|f| f.address).collect();
         assert_eq!(left, vec![0x8000_3000, 0x8000_3008]);
+    }
+
+    #[test]
+    fn extra_symbol_files_never_split_a_listed_function() {
+        let dir = std::env::temp_dir().join(format!("gcr-syms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("symbols.txt");
+        let b = dir.join("new_functions.txt");
+        std::fs::write(&a, "Reset = .text:0x800A83BC; // type:function size:0x70\n").unwrap();
+        std::fs::write(
+            &b,
+            "fn_800A83C0 = .text:0x800A83C0; // type:function size:0x1C\n\
+             fn_80003800 = .text:0x80003800; // type:function size:0x34\n",
+        )
+        .unwrap();
+        let got = RecompilationPipeline::symbol_function_discovery(&format!("{};{}", a.display(), b.display())).unwrap();
+        let addrs: Vec<u32> = got.functions.iter().map(|f| f.address).collect();
+        assert_eq!(addrs, vec![0x8000_3800, 0x800A_83BC]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

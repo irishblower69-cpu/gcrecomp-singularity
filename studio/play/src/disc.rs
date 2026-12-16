@@ -117,6 +117,11 @@ pub fn mount(path: &str, mem: &mut MemoryManager) -> bool {
     let _ = mem.write_u32(0x8000_00F4, bi2_addr);
     // Video mode the IPL leaves for the game: NTSC = 0, PAL = 1.
     let _ = mem.write_u32(0x8000_00CC, if is_pal(&id) { 1 } else { 0 });
+    // The IPL also leaves the video interface running in that format: display
+    // config (VI DCR) enabled, format in bits 8-9. VIInit only resets VI to
+    // NTSC when it finds VI off, and that NTSC overwrites 0x800000CC, so a PAL
+    // game then panics in VIConfigure ("Tried to change mode ... forbidden").
+    let _ = mem.write_u16(0xCC00_2002, if is_pal(&id) { 0x0101 } else { 0x0001 });
     // Console type in the boot info: retail.
     let _ = mem.write_u32(0x8000_002C, 0x0000_0003);
     log::info!(

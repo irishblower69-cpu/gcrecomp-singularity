@@ -42,6 +42,9 @@ import java.nio.file.Paths;
 import java.util.*;
 
 public class FindMore extends GhidraScript {
+    /// Function ranges from symbols.txt: start -> end.
+    private final TreeMap<Long, Long> knownRanges = new TreeMap<>();
+
     @Override
     public void run() throws Exception {
         String[] args = getScriptArgs();
@@ -54,7 +57,13 @@ public class FindMore extends GhidraScript {
                 // Any named address (functions and labels such as _savegpr_20).
                 if (x > 0 && e > x) {
                     try {
-                        known.add(Long.parseLong(l.substring(x + 3, e).trim(), 16));
+                        long a = Long.parseLong(l.substring(x + 3, e).trim(), 16);
+                        known.add(a);
+                        int s = l.indexOf("size:0x");
+                        if (l.contains("type:function") && s > 0) {
+                            String sz = l.substring(s + 7).split("\\s")[0];
+                            knownRanges.put(a, a + Long.parseLong(sz, 16));
+                        }
                     } catch (NumberFormatException ex) {
                         // ignore
                     }
@@ -88,6 +97,10 @@ public class FindMore extends GhidraScript {
                 long a = f.getEntryPoint().getOffset();
                 MemoryBlock b = currentProgram.getMemory().getBlock(f.getEntryPoint());
                 if (known.contains(a) || b == null || !b.isExecute()) continue;
+                // Inside a function symbols.txt already has (one Ghidra couldn't
+                // build, such as Reset's cache code): part of it, not a new one.
+                Map.Entry<Long, Long> in = knownRanges.floorEntry(a);
+                if (in != null && a < in.getValue()) continue;
                 long size = f.getBody().getMaxAddress().getOffset() - a + 1;
                 w.println(String.format("fn_%08X = .text:0x%08X; // type:function size:0x%X scope:global", a, a, size));
                 listed++;
