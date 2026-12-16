@@ -26,6 +26,7 @@ mod ops;
 mod programs;
 mod relmatch;
 mod relmatch_ui;
+mod relrefs;
 mod source;
 mod symaccurate;
 mod symmatch;

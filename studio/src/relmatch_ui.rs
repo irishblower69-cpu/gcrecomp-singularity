@@ -14,13 +14,29 @@ pub(crate) struct ModulesState {
     pub game: String,
     pub to_dol: bool,
     pub shared: bool,
+    /// Names from a reference decomp (the known one for the game, or `ref_path`).
+    pub use_ref: bool,
+    pub ref_path: String,
+    /// Also the reference's main.dol names, into symbols.txt.
+    pub main: bool,
+    pub derive: bool,
     pub filter: String,
     pub result: Arc<Mutex<Option<Shown>>>,
 }
 
 impl Default for ModulesState {
     fn default() -> Self {
-        Self { game: String::new(), to_dol: true, shared: true, filter: String::new(), result: Default::default() }
+        Self {
+            game: String::new(),
+            to_dol: true,
+            shared: true,
+            use_ref: true,
+            ref_path: String::new(),
+            main: true,
+            derive: true,
+            filter: String::new(),
+            result: Default::default(),
+        }
     }
 }
 
@@ -33,8 +49,11 @@ impl App {
              menus, ...). Modules are read and placed exactly as the recompiler places them, then their functions \
              are named: from main.dol's named functions (same code once linking differences are masked out, and \
              the same calls into main.dol), and identical unnamed functions found in two or more modules get one \
-             shared name, so a helper copied into many modules is worked out once. Names are kept per module in \
-             <game>\\rels\\<module>.txt with a report in matches.csv; a backup is kept for Undo.",
+             shared name, so a helper copied into many modules is worked out once. With a reference decomp \
+             (Mario Party 4-7 are known), its names are lined up with this game's code first, for main.dol and \
+             every module, even from another region's release. What is still unnamed then gets a descriptive name \
+             from how it is used. Names are kept per module in <game>\\rels\\<module>.txt with a report in \
+             matches.csv; a backup is kept for Undo.",
         )
         .color(DIM));
         ui.add_space(6.0);
@@ -77,8 +96,36 @@ impl App {
                  shared_XXXXXXXX, or the main.dol function's name when main.dol has the same code.",
             );
         });
+        let known = crate::relrefs::known(&self.rm.game);
         ui.horizontal(|ui| {
-            let ok = !busy && !self.rm.game.is_empty() && (self.rm.to_dol || self.rm.shared);
+            ui.checkbox(&mut self.rm.use_ref, "Reference decomp").on_hover_text(
+                "Names from a decompilation project (decomp-toolkit layout: config\\<version>\\symbols.txt and \
+                 rels\\<module>\\symbols.txt), lined up with this game's code by function sizes (main.dol) and code \
+                 shape (modules), so another region's decomp works too. Empty folder: the known decomp for this game, \
+                 downloaded once with git into tools\\refs.",
+            );
+            ui.add_enabled(
+                self.rm.use_ref,
+                egui::TextEdit::singleline(&mut self.rm.ref_path)
+                    .hint_text(match known {
+                        Some(k) => format!("{k} (known for this game) or a folder"),
+                        None => "a decomp folder (none known for this game)".to_string(),
+                    })
+                    .desired_width(300.0),
+            );
+            ui.add_enabled(self.rm.use_ref, egui::Checkbox::new(&mut self.rm.main, "Also main.dol")).on_hover_text(
+                "Put the reference's main.dol names into symbols.txt too (a backup first): this game's generic \
+                 functions get them, and a name that disagrees is replaced only where 8+ functions in a row line up. \
+                 Module code matched to main.dol and callbacks get better names from it. Recompile to use them.",
+            );
+            ui.checkbox(&mut self.rm.derive, "Derive the rest").on_hover_text(
+                "Descriptive names for what is still unnamed: <callee>_cb_XXXXXX when its address is handed to a named \
+                 function (omAddObjEx, HuPrcChildCreate, ...), <root>_sub_XXXXXX when it is only called from that named \
+                 function or its helpers. They show how code is reached, not its real name; real names replace them.",
+            );
+        });
+        ui.horizontal(|ui| {
+            let ok = !busy && !self.rm.game.is_empty() && (self.rm.to_dol || self.rm.shared || self.rm.use_ref || self.rm.derive);
             if ui.add_enabled(ok, egui::Button::new("Preview")).on_hover_text("Show what would be named, change nothing").clicked() {
                 action = Some(("match", true));
             }
@@ -92,7 +139,8 @@ impl App {
         if let Some((what, dry)) = action {
             if let Some(g) = self.games.iter().find(|g| g.id == self.rm.game).cloned() {
                 let out = self.rm.result.clone();
-                let (to_dol, shared) = (self.rm.to_dol, self.rm.shared);
+                let (to_dol, shared, derive) = (self.rm.to_dol, self.rm.shared, self.rm.derive);
+                let (use_ref, main, ref_path) = (self.rm.use_ref, self.rm.main, self.rm.ref_path.clone());
                 *out.lock().unwrap() = None;
                 self.start(&ctx, &format!("REL modules {}", g.id), move |c| {
                     let shown: Shown = match what {
@@ -101,7 +149,18 @@ impl App {
                             (format!("{}: {}", g.id, relmatch::summary(&s)), s.modules, Vec::new(), true)
                         }
                         "match" => {
-                            let (s, r, msg) = relmatch::run(&g, to_dol, shared, dry)?;
+                            let reference = if use_ref {
+                                c.log("Loading the reference decomp");
+                                let r = relmatch::reference_for(&g, Some(ref_path.as_str()).filter(|p| !p.trim().is_empty()), false)?;
+                                if r.is_none() {
+                                    c.log(&format!("No reference decomp known for {}: give a folder to use one", g.id));
+                                }
+                                r
+                            } else {
+                                None
+                            };
+                            let o = relmatch::Opts { reference, main, to_dol, shared, derive };
+                            let (s, r, msg) = relmatch::run_with(&g, &o, dry)?;
                             (msg, s.modules, r, dry)
                         }
                         _ => (relmatch::undo(&g)?, Vec::new(), Vec::new(), false),
@@ -123,8 +182,8 @@ impl App {
         }
         if !mods.is_empty() {
             egui::CollapsingHeader::new(format!("Modules ({})", mods.len())).default_open(renames.is_empty()).show(ui, |ui| {
-                egui::Grid::new("rm_mods").striped(true).num_columns(6).show(ui, |ui| {
-                    for h in ["Module", "ID", "Address", "Functions", "Named", "Code"] {
+                egui::Grid::new("rm_mods").striped(true).num_columns(8).show(ui, |ui| {
+                    for h in ["Module", "ID", "Address", "Functions", "Real names", "Shared", "Derived", "Code"] {
                         ui.label(RichText::new(h).strong());
                     }
                     ui.end_row();
@@ -135,6 +194,8 @@ impl App {
                         ui.monospace(m.functions.to_string());
                         let pct = if m.functions > 0 { m.named * 100 / m.functions } else { 0 };
                         ui.monospace(format!("{} ({pct}%)", m.named));
+                        ui.monospace(m.shared.to_string());
+                        ui.monospace(m.derived.to_string());
                         ui.monospace(format!("{} KB", m.code_bytes >> 10));
                         ui.end_row();
                     }
