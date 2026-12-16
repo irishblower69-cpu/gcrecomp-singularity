@@ -1035,6 +1035,8 @@ pub fn cli(root: &Path, dec_out: &Path, games: &[Game], g: &Game, rest: &[&str])
             },
             None => run_signatures(root, g, dry),
         },
+        "accurate" => crate::symaccurate::run(root, g, games, dry),
+        "evaluate" => crate::symaccurate::evaluate(root, g, games).map(|m| (Vec::new(), m)),
         "import" => match rest.get(1) {
             Some(f) => run_import(g, Path::new(f), dry),
             None => Err("give a .map, .csv or symbols.txt path".into()),
@@ -1062,7 +1064,7 @@ pub fn cli(root: &Path, dec_out: &Path, games: &[Game], g: &Game, rest: &[&str])
             Some(f) => build_builtin(g, Path::new(f)).map(|m| (Vec::new(), m)),
             None => Err("give the output .sig path".into()),
         },
-        other => Err(format!("unknown symbols command {other}: status, coverage, generate, match [from=<ID>] [dry], import <file> [dry], learn, undo")),
+        other => Err(format!("unknown symbols command {other}: status, coverage, generate, accurate [dry], match [from=<ID>] [dry], import <file> [dry], learn, undo")),
     };
     match res {
         Ok((r, msg)) => {

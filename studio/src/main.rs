@@ -23,6 +23,7 @@ mod library;
 mod ops;
 mod programs;
 mod source;
+mod symaccurate;
 mod symmatch;
 mod tools;
 mod toolsrun;

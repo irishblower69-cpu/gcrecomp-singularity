@@ -460,6 +460,19 @@ impl App {
                 });
             });
             ui.end_row();
+            ui.label(RichText::new("Accurate match").strong());
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Names only what the evidence supports, using every reference at once: the signatures below and every other game in your library that has names. A match is thrown out when the functions it calls disagree with names already known; short functions also need a caller or callee that agrees; look-alike candidates are told apart by their calls, or skipped. Names then spread through callers and callees, round after round. Each name is marked high or medium confidence.").color(DIM));
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Preview")).on_hover_text("Show what would be named, change nothing").clicked() {
+                        action = Some(("acc", true));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Name functions").strong().color(ACCENT))).clicked() {
+                        action = Some(("acc", false));
+                    }
+                });
+            });
+            ui.end_row();
             ui.label(RichText::new("SDK signatures").strong());
             ui.vertical(|ui| {
                 ui.label(RichText::new(format!("{} functions: {}", sigs.len(), sets.join(", "))).color(DIM));
@@ -566,9 +579,11 @@ impl App {
                 self.fx.reload_symbols = true;
             }
             let g = game.clone();
+            let games = self.games.clone();
             let dec_out = PathBuf::from(self.settings.dec_out.trim());
             self.start(ctx, &format!("Symbols {}", g.id), move |c| {
                 let r = match what {
+                    "acc" => crate::symaccurate::run(&root, &g, &games, dry),
                     "sig" => symmatch::run_signatures(&root, &g, dry),
                     "ref" => symmatch::run_reference(&g, reference.as_ref().ok_or("pick a game")?, dry),
                     "import" => symmatch::run_import(&g, file.as_deref().unwrap(), dry),
@@ -603,7 +618,8 @@ impl App {
                     ui.monospace(format!("{:08X}", r.addr));
                     ui.label(RichText::new(&r.old).color(DIM));
                     ui.label(RichText::new(&r.new).color(OK));
-                    ui.label(RichText::new(&r.how).color(DIM));
+                    let c = if r.how.starts_with("high") { OK } else if r.how.starts_with("medium") { WARN } else { DIM };
+                    ui.label(RichText::new(&r.how).color(c));
                     ui.end_row();
                 }
             });
