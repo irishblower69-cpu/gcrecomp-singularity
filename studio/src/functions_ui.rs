@@ -730,6 +730,25 @@ impl App {
             painter.text(rect.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("found %, last {} updates", pts.len()), egui::FontId::proportional(10.0), DIM);
         }
 
+        // REL modules: how many of their functions have real names (Modules page).
+        if !p.rels.is_empty() {
+            ui.add_space(8.0);
+            let r = p.rels_overall();
+            ui.label(RichText::new(format!("REL modules ({}): functions with real names", p.rels.len())).strong());
+            progress_bar(ui, &r, full, 18.0);
+            ui.label(RichText::new(format!("named {}", r.found)).color(OK)).on_hover_text("Name them on the Modules page (from main.dol and shared between modules)");
+            egui::CollapsingHeader::new("Each module").id_salt("rel_each").show(ui, |ui| {
+                let bar_w = (ui.available_width() - 200.0).clamp(160.0, 520.0);
+                egui::Grid::new("rel_bars").num_columns(2).show(ui, |ui| {
+                    for u in &p.rels {
+                        ui.label(&u.name);
+                        progress_bar(ui, u, bar_w, 14.0);
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+
         // Each piece.
         ui.add_space(8.0);
         ui.horizontal(|ui| {

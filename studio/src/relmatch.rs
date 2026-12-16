@@ -166,6 +166,10 @@ fn make_func(module: usize, addr: u32, name: String, words: &[u32], dol: &Dol, r
 
 /// The game's .rel files, in the order the recompiler places them.
 pub fn rel_files(g: &Game) -> Vec<PathBuf> {
+    rel_files_in(&g.dir)
+}
+
+fn rel_files_in(game_dir: &Path) -> Vec<PathBuf> {
     fn walk(d: &Path, out: &mut Vec<PathBuf>) {
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
@@ -177,7 +181,7 @@ pub fn rel_files(g: &Game) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    walk(&g.dir.join("files"), &mut out);
+    walk(&game_dir.join("files"), &mut out);
     out.sort_by_key(|p| p.to_string_lossy().to_lowercase());
     out
 }
@@ -190,9 +194,14 @@ pub fn names_dir(g: &Game) -> PathBuf {
 /// from code and relocations, as the recompiler finds them). Names already
 /// kept in `<game>\rels\<stem>.txt` are applied.
 pub fn scan(g: &Game) -> Result<Scan, String> {
-    let dol = Dol::load(&g.dol())?;
-    let text = fs::read_to_string(g.dir.join("symbols.txt"))
-        .map_err(|_| format!("{} has no symbols.txt: generate it on the Functions page first", g.id))?;
+    scan_dir(&g.dir, &g.id)
+}
+
+/// `scan` for the library folder of game `id`.
+pub fn scan_dir(game_dir: &Path, id: &str) -> Result<Scan, String> {
+    let dol = Dol::load(&game_dir.join("sys").join("main.dol"))?;
+    let text = fs::read_to_string(game_dir.join("symbols.txt"))
+        .map_err(|_| format!("{id} has no symbols.txt: generate it on the Functions page first"))?;
     let mut s = Scan::default();
     let syms = parse_symbols_txt(&text);
     let mut m0 = Module {
@@ -215,10 +224,10 @@ pub fn scan(g: &Game) -> Result<Scan, String> {
     m0.named = s.funcs.iter().filter(|f| !is_generic(&f.name)).count();
     s.modules.push(m0);
 
-    let dir = names_dir(g);
+    let dir = game_dir.join("rels");
     let mut base = STATIC_START;
     let mut stems = HashSet::new();
-    for path in rel_files(g) {
+    for path in rel_files_in(game_dir) {
         let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
         let Ok(rel) = fs::read(&path).map_err(|e| e.to_string()).and_then(|d| RelFile::parse(&file, d).map_err(|e| e.to_string()))
         else {
@@ -508,6 +517,17 @@ pub fn undo(g: &Game) -> Result<String, String> {
 }
 
 // ------------------------------------------------------------------- jobs --
+
+/// (module file, functions, named) per REL module, for the progress view
+/// (empty when the game has no modules or can't be read).
+pub fn module_counts(game_dir: &Path, id: &str) -> Vec<(String, usize, usize)> {
+    if rel_files_in(game_dir).is_empty() {
+        return Vec::new();
+    }
+    scan_dir(game_dir, id)
+        .map(|s| s.modules.into_iter().skip(1).map(|m| (m.file, m.functions, m.named)).collect())
+        .unwrap_or_default()
+}
 
 /// One line per module.
 pub fn summary(s: &Scan) -> String {

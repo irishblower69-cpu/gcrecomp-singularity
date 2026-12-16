@@ -1675,6 +1675,22 @@ pub struct Progress {
     pub history: Vec<(u64, UnitProgress)>,
     /// splits.txt units, or library names guessed from function names.
     pub from_splits: bool,
+    /// REL modules (relmatch): total = functions, found = with a real name,
+    /// unmatched = without one.
+    pub rels: Vec<UnitProgress>,
+}
+
+impl Progress {
+    /// Every REL module together.
+    pub fn rels_overall(&self) -> UnitProgress {
+        let mut o = UnitProgress { name: "REL modules".into(), ..Default::default() };
+        for r in &self.rels {
+            o.total += r.total;
+            o.found += r.found;
+            o.unmatched += r.unmatched;
+        }
+        o
+    }
 }
 
 fn now_unix() -> u64 {
@@ -1774,6 +1790,7 @@ impl Analysis {
             ..Default::default()
         };
         p.units = v["units"].as_array().map(|a| a.iter().map(UnitProgress::from_json).collect()).unwrap_or_default();
+        p.rels = v["rels"].as_array().map(|a| a.iter().map(UnitProgress::from_json).collect()).unwrap_or_default();
         if let Some(m) = v["verdicts"].as_object() {
             for (k, val) in m {
                 let verdict = match val.as_str() {
@@ -1843,6 +1860,10 @@ impl Analysis {
             verdicts,
             history: Vec::new(),
             from_splits,
+            rels: crate::relmatch::module_counts(&self.paths.game_dir, &self.paths.id)
+                .into_iter()
+                .map(|(name, total, named)| UnitProgress { name, total, found: named, unmatched: total - named, ..Default::default() })
+                .collect(),
         };
         history.push((p.time, p.overall.clone()));
         if history.len() > 200 {
@@ -1856,6 +1877,7 @@ impl Analysis {
             "from_splits": p.from_splits,
             "overall": p.overall.to_json(),
             "units": p.units.iter().map(|u| u.to_json()).collect::<Vec<_>>(),
+            "rels": p.rels.iter().map(|u| u.to_json()).collect::<Vec<_>>(),
             "verdicts": p.verdicts.iter().map(|(a, v)| (hex(*a), json!(v.label()))).collect::<serde_json::Map<_, _>>(),
             "history": p.history.iter().map(|(t, u)| { let mut v = u.to_json(); v["time"] = json!(t); v }).collect::<Vec<_>>(),
         });
@@ -1873,6 +1895,13 @@ impl Progress {
             "overall": self.overall.to_json(),
             "history": self.history.iter().map(|(t, u)| json!({"time": t, "found": u.found, "total": u.total, "pass": u.pass})).collect::<Vec<_>>(),
         });
+        if !self.rels.is_empty() {
+            let o = self.rels_overall();
+            v["rels"] = json!({ "modules": self.rels.len(), "functions": o.total, "named": o.found });
+            if units {
+                v["rels"]["each"] = json!(self.rels.iter().map(|u| u.to_json()).collect::<Vec<_>>());
+            }
+        }
         if units {
             v["units"] = json!(self.units.iter().map(|u| u.to_json()).collect::<Vec<_>>());
         }
