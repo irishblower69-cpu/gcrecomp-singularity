@@ -17,7 +17,7 @@ gcrecomp-ax = { path = "../gcrecomp-ax" }
 sdl2 = "0.35"
 pollster = "0.3"
 png = "0.17"
-gilrs = "0.10"
+gilrs = "0.11"
 gcrecomp-runtime = { path = "../gcrecomp-runtime" }
 gcrecomp-ui = { path = "../gcrecomp-ui" }
 gcrecomp-lua = { path = "../gcrecomp-lua" }
