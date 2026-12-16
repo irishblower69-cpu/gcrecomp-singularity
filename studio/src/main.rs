@@ -21,6 +21,7 @@ mod gcdata;
 mod jobs;
 mod library;
 mod nwii;
+mod nwiirel;
 mod ops;
 mod programs;
 mod source;
@@ -1051,6 +1052,23 @@ exts.extend(disc::ARCHIVE_EXTS);
             ui.checkbox(&mut self.nwii_build, "Build the exported C++ project (CMake + MSVC)");
             self.need(ui, &["msvc"]);
         });
+        if let Some(g) = self.game(&self.rec.game) {
+            let dir = nwii::out_dir(Path::new(self.settings.rec_out.trim()), &g.id);
+            let seen = std::fs::read_to_string(dir.join("rels-seen.txt")).unwrap_or_default();
+            let n = nwiirel::parse_seen(&seen).len();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!(
+                    "REL modules captured so far: {n}. Each run of the NWiiRecomp build saves the modules the game links; recompile afterwards to recompile them ahead of time."
+                )).small().color(DIM));
+            });
+            let bat = dir.join("run.bat");
+            let exe = dir.join("build/Release").join(format!("{}.exe", nwii::project_name(&g.id)));
+            if bat.is_file() && exe.is_file() && ui.button("Play the NWiiRecomp build").clicked() {
+                let mut c = Command::new("cmd");
+                c.arg("/c").arg("start").arg("").arg(&bat).current_dir(&dir);
+                let _ = c.spawn();
+            }
+        }
         ui.add_space(8.0);
         let run = ui.add_enabled(
             ready.is_some(),

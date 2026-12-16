@@ -18,6 +18,7 @@
 //! generated project), build\ (its CMake build) and run.bat.
 
 use crate::jobs::Ctx;
+use crate::nwiirel;
 use crate::ops::Input;
 use crate::tools;
 use std::fs;
@@ -285,23 +286,65 @@ pub fn recompile(
         Some(g) => g.dir.clone(),
         None => input.dol.clone(),
     };
-    let csv = match symbols {
+    let mut csv_text = String::new();
+    match symbols {
         Some(s) => {
             let text = fs::read_to_string(s).map_err(|e| format!("{}: {e}", s.display()))?;
             let (csv, n) = symbols_csv(&text);
-            let p = dir.join("symbols.csv");
-            fs::write(&p, csv).map_err(|e| e.to_string())?;
-            ctx.log(format!("Symbols: {n} functions from {} -> {}", s.display(), p.display()));
-            Some(p)
+            ctx.log(format!("Symbols: {n} functions from {}", s.display()));
+            csv_text = csv;
         }
         None => {
             ctx.log("No symbols: NWiiRecomp finds functions itself (names come from the Dolphin SDK signature database).");
-            None
         }
+    }
+    // REL modules: recompiled ahead of time at the addresses earlier runs of
+    // this build saw the game link them (rels-seen.txt, see nwiirel.rs).
+    let rels = input.game.as_ref().map(|g| nwiirel::scan(&g.dir)).unwrap_or_default();
+    let seen_file = dir.join("rels-seen.txt");
+    let (aot, notes) = nwiirel::choose(&rels, &nwiirel::parse_seen(&fs::read_to_string(&seen_file).unwrap_or_default()));
+    if !rels.is_empty() {
+        ctx.log(format!(
+            "REL modules: {} on the disc, {} recompiled ahead of time{}",
+            rels.len(),
+            aot.len(),
+            if aot.is_empty() { "" } else { ":" }
+        ));
+        for a in &aot {
+            ctx.log(format!(
+                "  {} at 0x{:08X} (bss 0x{:08X}, {} entry points)",
+                a.file.name,
+                a.base,
+                a.bss,
+                a.file.roots.len()
+            ));
+        }
+        for n in &notes {
+            ctx.log(format!("  {n}"));
+        }
+        ctx.log(format!(
+            "  The others run in NWiiRecomp's interpreter. Each run of this build saves the modules the game \
+             links to {}; recompile again afterwards to include them.",
+            seen_file.display()
+        ));
+        let (rows, n) = nwiirel::roots_csv(&aot);
+        if n > 0 {
+            if csv_text.is_empty() {
+                csv_text.push_str("Name,Location,Size\n");
+            }
+            csv_text.push_str(&rows);
+        }
+    }
+    let csv = if csv_text.is_empty() {
+        None
+    } else {
+        let p = dir.join("symbols.csv");
+        fs::write(&p, &csv_text).map_err(|e| e.to_string())?;
+        Some(p)
     };
     let sig = Some(sigdb(root)).filter(|p| p.is_file());
     let cfg = dir.join("config.toml");
-    let text = config_toml(
+    let mut text = config_toml(
         input,
         &ConfigPaths {
             game: &game,
@@ -310,25 +353,22 @@ pub fn recompile(
             sigdb: sig.as_deref(),
         },
     );
+    text.push_str(&nwiirel::toml(&aot));
     fs::write(&cfg, text).map_err(|e| e.to_string())?;
     ctx.log(format!("Config: {}", cfg.display()));
-    if let Some(g) = &input.game {
-        let rels = count_rels(&g.dir.join("files"));
-        if rels > 0 {
-            ctx.log(format!(
-                "Note: the disc has {rels} .rel modules. NWiiRecomp only recompiles them ahead of time \
-                 with [[rel_aot]] entries (path, module_base, bss_base) that the studio can't know; \
-                 add them to config.toml by hand if needed."
-            ));
-        }
-    }
-    // NWiiRecomp asks for a clean export folder.
+    // NWiiRecomp asks for a clean export folder. The old one is kept aside so
+    // files that come out the same keep their time and aren't compiled again.
     let export = dir.join("export");
+    let old = dir.join("export.old");
+    if old.exists() {
+        fs::remove_dir_all(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+    }
     if export.exists() {
-        fs::remove_dir_all(&export).map_err(|e| format!("{}: {e}", export.display()))?;
+        fs::rename(&export, &old).map_err(|e| format!("{}: {e}", export.display()))?;
     }
     ctx.progress(0.0, "Recompiling PowerPC -> C++ (NWiiRecomp)");
-    ctx.run(Command::new(&exe).arg("config.toml").current_dir(&dir))?;
+    let ran = ctx.run(Command::new(&exe).arg("config.toml").current_dir(&dir));
+    ran?;
     // It exits 0 even when exporting failed.
     if !export.join("CMakeLists.txt").is_file() {
         return Err(format!("NWiiRecomp didn't export a project into {}", export.display()));
@@ -341,6 +381,26 @@ pub fn recompile(
         })
         .unwrap_or(0);
     ctx.log(format!("C++ project: {} ({cpp} .cpp files)", export.display()));
+    if !rels.is_empty() {
+        let main = export.join("main_output.cpp");
+        let dol = fs::read(&input.dol).map_err(|e| format!("{}: {e}", input.dol.display()))?;
+        let end = nwiirel::dol_end(&dol).ok_or("main.dol: bad header")?;
+        let src = fs::read_to_string(&main).map_err(|e| format!("{}: {e}", main.display()))?;
+        match nwiirel::patch_dispatcher(&src, &nwiirel::guard_cpp(end, &aot)) {
+            Some(p) => {
+                fs::write(&main, p).map_err(|e| e.to_string())?;
+                ctx.log("Added the REL module capture and guard to main_output.cpp");
+            }
+            None => ctx.log(
+                "Warning: main_output.cpp doesn't look as expected; REL modules won't be captured or guarded",
+            ),
+        }
+    }
+    let kept = keep_times(&old, &export, &export);
+    if kept > 0 {
+        ctx.log(format!("{kept} files are unchanged since the last recompile and won't be rebuilt"));
+    }
+    let _ = fs::remove_dir_all(&old);
     let name = project_name(&input.id);
     let game_exe = dir.join("build/Release").join(format!("{name}.exe"));
     fs::write(
@@ -374,18 +434,29 @@ pub fn recompile(
     ))
 }
 
-fn count_rels(dir: &Path) -> usize {
+/// Give every file under `new` that is byte-identical to its counterpart
+/// under `old` the old file's modification time. Returns how many.
+fn keep_times(old: &Path, new: &Path, dir: &Path) -> usize {
     let Ok(rd) = fs::read_dir(dir) else { return 0 };
-    rd.flatten()
-        .map(|e| {
-            let p = e.path();
-            if p.is_dir() {
-                count_rels(&p)
-            } else {
-                usize::from(p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rel")))
-            }
-        })
-        .sum()
+    let mut n = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            n += keep_times(old, new, &p);
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(new) else { continue };
+        let o = old.join(rel);
+        let Ok(t) = fs::metadata(&o).and_then(|m| m.modified()) else { continue };
+        let same = match (fs::metadata(&p), fs::metadata(&o)) {
+            (Ok(a), Ok(b)) if a.len() == b.len() => fs::read(&p).ok() == fs::read(&o).ok(),
+            _ => false,
+        };
+        if same && fs::File::options().write(true).open(&p).and_then(|f| f.set_modified(t)).is_ok() {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// cmake configure + build of export\ into build\, with the dependencies
