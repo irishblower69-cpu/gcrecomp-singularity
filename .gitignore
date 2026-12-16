@@ -45,3 +45,13 @@ dist/gcdata/
 dist/Ghidra-GameCube-Loader-master/
 dist/output/
 dist/DEPENDENCIES.txt
+
+# Game data never goes in the repo: each user's own library, projects and
+# builds stay on their PC (symbols, splits, patches, box art, discs).
+dist/library/
+dist/projects/
+dist/game-builds/
+library/
+projects/
+game-builds/
+launcher/assets/

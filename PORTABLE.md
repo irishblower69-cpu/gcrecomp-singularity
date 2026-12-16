@@ -5,7 +5,7 @@ launcher) in one folder. Nothing in it depends on where it sits or on whose PC i
 
 ## Quick start (any Windows 10/11 PC)
 
-1. Copy or clone this folder anywhere, e.g. `git clone https://github.com/heai25/gcrecomp-singularity`.
+1. Copy or clone this folder anywhere, e.g. `git clone https://github.com/irishblower69-cpu/gcrecomp-singularity`.
 2. Open `dist\` and run `Start-GCRecompStudio.bat` (or `GCRecompStudio.exe`).
 3. In the studio, open **Dependencies** and click **Download all missing**. dtk, 7-Zip,
    Rust, the JDK, Ghidra, the Ghidra GameCube Loader, Python, ninja, objdiff and Git all
@@ -56,7 +56,7 @@ the studio itself, with no Dolphin or decomp-toolkit needed:
 
 | Path | What |
 |---|---|
-| `dist\` | Portable studio: prebuilt exes, `SDL2.dll`, `library\GUNE5D` (symbols, splits, patches), `projects\GUNE5D-decomp\config` |
+| `dist\` | Portable studio: prebuilt exes and `SDL2.dll`. No game files: `library\`, `projects\` and `game-builds\` are created on first use and never committed |
 | `gcrecomp-core`, `-runtime`, `-gx`, `-ax`, `-lua`, `-cli`, `-ui`, `-web` | Recompiler and runtime crates |
 | `game\` | Native game host (renderer, audio, input, netplay) |
 | `recompiled\` | Generated game code. Only a placeholder is committed. Run **Recompile** to regenerate it |
