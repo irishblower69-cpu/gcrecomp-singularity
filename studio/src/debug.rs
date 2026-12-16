@@ -47,7 +47,20 @@ pub struct Paths {
 
 impl Paths {
     pub fn new(game: &Game, rec_out: &Path, dec_out: &Path) -> Self {
-        let rec_dir = rec_out.join(format!("{}-recompiled", game.id));
+        // The Recompile folder may have been changed since this game was
+        // recompiled: then use the studio's usual folders that have its code.
+        let name = format!("{}-recompiled", game.id);
+        let has_code = |d: &Path| d.join(&name).join("rust/src/lib.rs").is_file();
+        let root = crate::studio_root();
+        let rec_out = if has_code(rec_out) {
+            rec_out.to_path_buf()
+        } else {
+            [root.join("projects"), root.join("game-builds")]
+                .into_iter()
+                .find(|d| has_code(d))
+                .unwrap_or_else(|| rec_out.to_path_buf())
+        };
+        let rec_dir = rec_out.join(&name);
         let decomp = dec_out.join(format!("{}-decomp", game.id));
         Paths {
             id: game.id.clone(),
