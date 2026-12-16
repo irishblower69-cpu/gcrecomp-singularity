@@ -250,6 +250,73 @@ pub fn translate(raw: u32, _addr: u32) -> Option<String> {
     })
 }
 
+/// Translate a D-form instruction whose 16-bit immediate is only known at run
+/// time: `h` is a Rust expression (u32, 0..=0xFFFF) for the field. Used for REL
+/// modules, where the game's `OSLink` fills in address halves (`@ha`/`@l`/`@h`)
+/// when it loads the module. `None` for instructions that carry no such field.
+pub fn translate_imm(raw: u32, h: &str) -> Option<String> {
+    let op = raw >> 26;
+    let rd = (raw >> 21) & 0x1F;
+    let ra = (raw >> 16) & 0x1F;
+    let s = format!("(({h}) as u16 as i16 as i32 as u32)");
+    let u = format!("(({h}) & 0xFFFF)");
+    let ea = |update: bool| {
+        if ra == 0 && !update {
+            s.clone()
+        } else {
+            format!("ctx.gpr[{ra}].wrapping_add({s})")
+        }
+    };
+    Some(match op {
+        7 => format!("ctx.gpr[{rd}] = ctx.gpr[{ra}].wrapping_mul({s});"),
+        8 => format!("ctx.gpr[{rd}] = addc(ctx, !ctx.gpr[{ra}], {s}, 1);"),
+        10 => format!("cmpu(ctx, {}, ctx.gpr[{ra}], {u});", (raw >> 23) & 7),
+        11 => format!("cmps(ctx, {}, ctx.gpr[{ra}], {s});", (raw >> 23) & 7),
+        12 | 13 => set_rd(rd, format!("addc(ctx, ctx.gpr[{ra}], {s}, 0)"), op == 13),
+        14 => format!("ctx.gpr[{rd}] = {};", ea(false)),
+        15 => {
+            if ra == 0 {
+                format!("ctx.gpr[{rd}] = {u} << 16;")
+            } else {
+                format!("ctx.gpr[{rd}] = ctx.gpr[{ra}].wrapping_add({u} << 16);")
+            }
+        }
+        24 => format!("ctx.gpr[{ra}] = ctx.gpr[{rd}] | {u};"),
+        25 => format!("ctx.gpr[{ra}] = ctx.gpr[{rd}] | ({u} << 16);"),
+        26 => format!("ctx.gpr[{ra}] = ctx.gpr[{rd}] ^ {u};"),
+        27 => format!("ctx.gpr[{ra}] = ctx.gpr[{rd}] ^ ({u} << 16);"),
+        28 => set_rd(ra, format!("ctx.gpr[{rd}] & {u}"), true),
+        29 => set_rd(ra, format!("ctx.gpr[{rd}] & ({u} << 16)"), true),
+        46 => format!(
+            "{{ let ea = {}; for i in {rd}..32usize {{ ctx.gpr[i] = r32(memory, ea.wrapping_add(((i - {rd}) * 4) as u32)); }} }}",
+            ea(false)
+        ),
+        47 => format!(
+            "{{ let ea = {}; for i in {rd}..32usize {{ w32(memory, ea.wrapping_add(((i - {rd}) * 4) as u32), ctx.gpr[i]); }} }}",
+            ea(false)
+        ),
+        32..=55 => {
+            let kind = match op {
+                32 | 33 => "lwz",
+                34 | 35 => "lbz",
+                36 | 37 => "stw",
+                38 | 39 => "stb",
+                40 | 41 => "lhz",
+                42 | 43 => "lha",
+                44 | 45 => "sth",
+                48 | 49 => "lfs",
+                50 | 51 => "lfd",
+                52 | 53 => "stfs",
+                54 | 55 => "stfd",
+                _ => return None,
+            };
+            let update = op & 1 == 1;
+            load_store(kind, rd, ra, ea(update), update)
+        }
+        _ => return None,
+    })
+}
+
 fn op19(raw: u32) -> Option<String> {
     let bt = (raw >> 21) & 0x1F;
     let ba = (raw >> 16) & 0x1F;

@@ -352,8 +352,10 @@ impl RecompilationPipeline {
         // Unknown address (e.g. an indirect branch to an address we didn't
         // recompile): report it once per address (missing_call dedupes, so a
         // bctr-to-CTR loop can't flood the log) and return.
+        // A REL module's function (static address, or where the game loaded
+        // the module): see runtime::rel.
         rust_code.push_str(
-            "        _ => {\n            gcrecomp_core::runtime::missing_call(address);\n            Ok(None)\n        }\n",
+            "        _ => {\n            if let Some(r) = gcrecomp_core::runtime::rel::dispatch(address, ctx, memory) {\n                return r;\n            }\n            gcrecomp_core::runtime::missing_call(address);\n            Ok(None)\n        }\n",
         );
         rust_code.push_str("    }\n");
         rust_code.push_str("}\n\n");
@@ -432,6 +434,24 @@ impl RecompilationPipeline {
             img_path.display(),
             image.len()
         );
+
+        // REL modules (GCRECOMP_RELS = .rel files separated by ';'): one Rust
+        // module each, in GCRECOMP_REL_OUT (default: rels/ next to the output).
+        if let Ok(list) = std::env::var("GCRECOMP_RELS") {
+            let rels: Vec<std::path::PathBuf> = list
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect();
+            let out = std::env::var("GCRECOMP_REL_OUT").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+                std::path::Path::new(output_path).with_file_name("rels")
+            });
+            log::info!("Recompiling {} REL modules into {}", rels.len(), out.display());
+            let done = crate::recompiler::rel::recompile_all(dol_file, &rels, &out)?;
+            let funcs: usize = done.iter().map(|g| g.functions).sum();
+            log::info!("REL modules: {} recompiled, {funcs} functions", done.len());
+        }
 
         log::info!("Recompilation complete!");
         Ok(())
@@ -1079,7 +1099,7 @@ impl RecompilationPipeline {
     /// ~3000-arm match costs a binary search per call), and after every call
     /// re-mark the caller as the running function for the sampling profiler.
     /// Only functions that were actually emitted (`pub fn NAME(`) are linked.
-    fn link_direct_calls(code: &str, names: &std::collections::HashMap<u32, String>) -> String {
+    pub(crate) fn link_direct_calls(code: &str, names: &std::collections::HashMap<u32, String>) -> String {
         const PAT: &str = "let _ = call_function_by_address(";
         const ARGS: &str = "u32, ctx, memory";
         let emitted: std::collections::HashSet<&str> = code
@@ -1163,7 +1183,7 @@ impl RecompilationPipeline {
     /// while a longjmp unwinds; a function that called `setjmp` stops the unwind
     /// when it is the target and carries on after that `setjmp` call.
     /// Nothing changes in a game without setjmp.
-    fn add_longjmp_unwinding(code: &str, setjmps: &std::collections::HashSet<String>) -> String {
+    pub(crate) fn add_longjmp_unwinding(code: &str, setjmps: &std::collections::HashSet<String>) -> String {
         if setjmps.is_empty() {
             return code.to_string();
         }

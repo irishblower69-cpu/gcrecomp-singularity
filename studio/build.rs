@@ -25,6 +25,7 @@ const ITEMS: &[&str] = &[
     "launcher/Cargo.toml",
     "launcher/src",
     "recompiled/Cargo.toml",
+    "recompiled/rels",
     "GameCubeRecompiled/SDL2.lib",
     "GameCubeRecompiled/SDL2.dll",
     "scripts/ghidra_export.py",

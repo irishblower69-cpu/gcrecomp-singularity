@@ -7,4 +7,5 @@ pub mod ghidra;
 pub mod optimizer;
 pub mod parser;
 pub mod pipeline;
+pub mod rel;
 pub mod validator;

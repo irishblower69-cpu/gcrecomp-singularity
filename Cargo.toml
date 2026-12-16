@@ -36,6 +36,87 @@ debug = false
 opt-level = 0
 incremental = false
 
+[profile.dev.package.gcrecomp-rels-0]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-1]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-2]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-3]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-4]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-5]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-6]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-7]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-8]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-9]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-10]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-11]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-12]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-13]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-14]
+debug = false
+opt-level = 0
+incremental = false
+
+[profile.dev.package.gcrecomp-rels-15]
+debug = false
+opt-level = 0
+incremental = false
+
+
 [workspace.package]
 version = "0.0.1-alpha"
 edition = "2021"
@@ -109,3 +190,69 @@ panic = "unwind"
 [profile.game.package.recompiled]
 opt-level = 2
 codegen-units = 256
+
+# Recompiled REL modules (recompiled/rels): treated like `recompiled`.
+[profile.game.package.gcrecomp-rels-0]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-1]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-2]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-3]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-4]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-5]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-6]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-7]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-8]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-9]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-10]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-11]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-12]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-13]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-14]
+opt-level = 2
+codegen-units = 256
+
+[profile.game.package.gcrecomp-rels-15]
+opt-level = 2
+codegen-units = 256
+

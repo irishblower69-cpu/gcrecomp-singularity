@@ -1,0 +1,13 @@
+[package]
+name = "gcrecomp-rels-14"
+version.workspace = true
+edition.workspace = true
+
+# Recompiled REL modules (shard 14), written by GCRecomp Studio at build time.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+gcrecomp-core = { path = "../../../gcrecomp-core" }
+anyhow = { workspace = true }
+log = { workspace = true }

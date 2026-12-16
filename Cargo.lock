@@ -1749,6 +1749,150 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcrecomp-rels-0"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-1"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-10"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-11"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-12"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-13"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-14"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-15"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-2"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-3"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-4"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-5"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-6"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-7"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-8"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
+name = "gcrecomp-rels-9"
+version = "0.0.1-alpha"
+dependencies = [
+ "anyhow",
+ "gcrecomp-core",
+ "log",
+]
+
+[[package]]
 name = "gcrecomp-runtime"
 version = "0.0.1-alpha"
 dependencies = [
@@ -4305,6 +4449,22 @@ version = "0.0.1-alpha"
 dependencies = [
  "anyhow",
  "gcrecomp-core",
+ "gcrecomp-rels-0",
+ "gcrecomp-rels-1",
+ "gcrecomp-rels-10",
+ "gcrecomp-rels-11",
+ "gcrecomp-rels-12",
+ "gcrecomp-rels-13",
+ "gcrecomp-rels-14",
+ "gcrecomp-rels-15",
+ "gcrecomp-rels-2",
+ "gcrecomp-rels-3",
+ "gcrecomp-rels-4",
+ "gcrecomp-rels-5",
+ "gcrecomp-rels-6",
+ "gcrecomp-rels-7",
+ "gcrecomp-rels-8",
+ "gcrecomp-rels-9",
  "log",
 ]
 

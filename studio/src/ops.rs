@@ -75,6 +75,7 @@ fn crate_files(
     input: &Input,
     dir: &Path,
     multi: bool,
+    rels: bool,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let rs = dir.join("rust/src");
     let read = |p: &Path| fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
@@ -115,7 +116,7 @@ fn crate_files(
             progs.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join(", ")
         ));
     }
-    files.push(("lib.rs".into(), programs::wrapper(&progs).into_bytes()));
+    files.push(("lib.rs".into(), programs::wrapper(&progs, rels).into_bytes()));
     Ok(files)
 }
 
@@ -980,6 +981,18 @@ pub fn recompile(
             o.switch_names
         ));
     }
+    // REL modules (code the game loads with OSLink): recompiled too, each into
+    // its own Rust module under rust/rels/.
+    let rel_out = rust.join("rels");
+    let _ = fs::remove_dir_all(&rel_out);
+    if let Some(g) = &input.game {
+        let rels = rel_files(g);
+        if !rels.is_empty() {
+            ctx.log(format!("Also recompiling {} REL modules from the disc", rels.len()));
+            let list: Vec<String> = rels.iter().map(|p| p.display().to_string()).collect();
+            cmd.env("GCRECOMP_RELS", list.join(";")).env("GCRECOMP_REL_OUT", &rel_out);
+        }
+    }
     ctx.progress(0.0, "Recompiling PowerPC -> Rust");
     ctx.run(&mut cmd)?;
     let size = fs::metadata(&lib_rs).map(|m| m.len()).unwrap_or(0);
@@ -1309,7 +1322,16 @@ fn build(
         ("gcrecomp-play", "play.exe")
     };
     let gen = src.join("recompiled/src");
-    let files = crate_files(ctx, input, dir, package == "gcrecomp-play")?;
+    // REL modules: their crates exist in this source, and the recompile made some.
+    let has_rels = dir.join("rust/rels/modules.txt").is_file();
+    let rels = package == "gcrecomp-play" && has_rels && src.join("recompiled/rels/r0/Cargo.toml").is_file();
+    if has_rels && !rels {
+        ctx.log(format!(
+            "{} can't build REL modules (no recompiled/rels); the game will stop at its first REL call",
+            src.display()
+        ));
+    }
+    let files = crate_files(ctx, input, dir, package == "gcrecomp-play", rels)?;
     if !custom.is_empty() {
         backup_generated(ctx, &gen, &files)?;
     }
@@ -1331,6 +1353,9 @@ fn build(
             fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))?;
             touch(&p)?;
         }
+    }
+    if src.join("recompiled/rels/r0/Cargo.toml").is_file() {
+        write_rel_shards(ctx, &src, &dir.join("rust/rels"), rels)?;
     }
     ctx.log(format!("Building in {} (runtime: {package})", src.display()));
     ctx.progress(0.0, "Building native game (first build: 15-30 minutes)");
@@ -1402,6 +1427,89 @@ fn build(
         input.id,
         pc.join("game.exe").display()
     ))
+}
+
+/// Spread the recompiled REL modules (`rels`: the recompile's rust/rels/) over
+/// the source's REL crates (recompiled/rels/r0..), largest first onto the
+/// emptiest crate, so they compile in parallel. With `use_rels` false every
+/// crate is emptied.
+fn write_rel_shards(ctx: &Ctx, src: &Path, rels: &Path, use_rels: bool) -> Result<(), String> {
+    let n = programs::REL_SHARDS;
+    let mut mods: Vec<(String, u64)> = Vec::new();
+    if use_rels {
+        let index = fs::read_to_string(rels.join("modules.txt")).map_err(|e| e.to_string())?;
+        for line in index.lines() {
+            let Some(stem) = line.split('\t').next().filter(|s| !s.is_empty()) else { continue };
+            let size = fs::metadata(rels.join(format!("{stem}.rs"))).map(|m| m.len()).unwrap_or(0);
+            mods.push((stem.to_string(), size));
+        }
+    }
+    mods.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut shards: Vec<(u64, Vec<String>)> = vec![(0, Vec::new()); n];
+    for (stem, size) in mods.iter() {
+        let i = (0..n).min_by_key(|&i| (shards[i].0, i)).unwrap_or(0);
+        shards[i].0 += size;
+        shards[i].1.push(stem.clone());
+    }
+    for (i, (_, stems)) in shards.iter_mut().enumerate() {
+        stems.sort();
+        let dst = src.join(format!("recompiled/rels/r{i}/src"));
+        mkdir(&dst)?;
+        let mut lib = format!(
+            "//! Recompiled REL modules, shard {i} (written by GCRecomp Studio).\n\
+             #![allow(warnings, clippy::all, clippy::pedantic, clippy::nursery)]\n\n"
+        );
+        for s in stems.iter() {
+            lib += &format!("#[path = \"{s}.rs\"]\npub mod {s};\n");
+        }
+        lib += "\npub static MODULES: &[gcrecomp_core::runtime::rel::Module] = &[";
+        for s in stems.iter() {
+            lib += &format!("{s}::MODULE, ");
+        }
+        lib += "];\n";
+        let mut want: Vec<(String, Vec<u8>)> = vec![("lib.rs".into(), lib.into_bytes())];
+        for s in stems.iter() {
+            let p = rels.join(format!("{s}.rs"));
+            want.push((format!("{s}.rs"), fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?));
+        }
+        if let Ok(rd) = fs::read_dir(&dst) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".rs") && !want.iter().any(|(f, _)| *f == name) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        for (name, data) in &want {
+            let p = dst.join(name);
+            if fs::read(&p).ok().as_deref() != Some(&data[..]) {
+                fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))?;
+                touch(&p)?;
+            }
+        }
+    }
+    if !mods.is_empty() {
+        ctx.log(format!("REL modules: {} in {n} crates", mods.len()));
+    }
+    Ok(())
+}
+
+/// The disc's REL modules (`.rel` files anywhere under files/).
+fn rel_files(game: &Game) -> Vec<PathBuf> {
+    fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("rel")) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&game.dir.join("files"), &mut out);
+    out.sort();
+    out
 }
 
 /// Everything the generic runtime reads next to game.exe, made for this game:

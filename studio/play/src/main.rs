@@ -155,6 +155,8 @@ fn spawn_game(tx: std::sync::mpsc::SyncSender<Frame>) {
             gcrecomp_core::runtime::sdk::os::os_init(&mut os_state, &mut memory);
             let booted = boot::select_from_env();
             (recompiled::active().load_image)(&mut memory);
+            // REL modules the game loads with OSLink (see gcrecomp_core::runtime::rel).
+            gcrecomp_core::runtime::rel::init(recompiled::REL_SHARDS, recompiled::call_function_by_address);
             let Some(iso) = find_disc() else {
                 log::error!("No disc image chosen; exiting");
                 std::process::exit(1);

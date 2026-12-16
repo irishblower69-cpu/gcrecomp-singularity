@@ -10,3 +10,21 @@ path = "src/lib.rs"
 gcrecomp-core = { path = "../gcrecomp-core" }
 anyhow = { workspace = true }
 log = { workspace = true }
+
+# REL modules, spread over 16 crates so they compile in parallel.
+rels0 = { package = "gcrecomp-rels-0", path = "rels/r0" }
+rels1 = { package = "gcrecomp-rels-1", path = "rels/r1" }
+rels2 = { package = "gcrecomp-rels-2", path = "rels/r2" }
+rels3 = { package = "gcrecomp-rels-3", path = "rels/r3" }
+rels4 = { package = "gcrecomp-rels-4", path = "rels/r4" }
+rels5 = { package = "gcrecomp-rels-5", path = "rels/r5" }
+rels6 = { package = "gcrecomp-rels-6", path = "rels/r6" }
+rels7 = { package = "gcrecomp-rels-7", path = "rels/r7" }
+rels8 = { package = "gcrecomp-rels-8", path = "rels/r8" }
+rels9 = { package = "gcrecomp-rels-9", path = "rels/r9" }
+rels10 = { package = "gcrecomp-rels-10", path = "rels/r10" }
+rels11 = { package = "gcrecomp-rels-11", path = "rels/r11" }
+rels12 = { package = "gcrecomp-rels-12", path = "rels/r12" }
+rels13 = { package = "gcrecomp-rels-13", path = "rels/r13" }
+rels14 = { package = "gcrecomp-rels-14", path = "rels/r14" }
+rels15 = { package = "gcrecomp-rels-15", path = "rels/r15" }

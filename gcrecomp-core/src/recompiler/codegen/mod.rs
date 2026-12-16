@@ -25,6 +25,25 @@ pub struct CodeGenerator {
     jump_targets: BTreeSet<u32>,
     /// Runtime-switchable patches: instruction address -> (switch index, new word).
     switches: HashMap<u32, (usize, u32)>,
+    /// REL module being generated (see `recompiler::rel`); `None` for main.dol.
+    rel: Option<RelCode>,
+}
+
+/// What code generation needs to know about a REL module: its code runs
+/// wherever the game loaded it, so address halves and some branch targets come
+/// from the relocations the game's `OSLink` applied, read at run time.
+#[derive(Debug, Clone, Default)]
+pub struct RelCode {
+    /// The module's fixed recompile-time address (function names, `lr` values).
+    pub static_base: u32,
+    /// Instruction address -> offset in the module of its 16-bit field
+    /// (`@ha`/`@l`/`@h` of an address inside the module).
+    pub imm: HashMap<u32, u32>,
+    /// Branch address -> absolute target (calls into main.dol).
+    pub branch_abs: HashMap<u32, u32>,
+    /// Branch address -> offset in the module of the branch (target read at
+    /// run time: a branch into another REL).
+    pub branch_rt: HashMap<u32, u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +65,21 @@ impl CodeGenerator {
             _basic_block_map: HashMap::new(),
             jump_targets: BTreeSet::new(),
             switches: HashMap::new(),
+            rel: None,
         }
+    }
+
+    /// Generate code for a REL module (see [`RelCode`]).
+    pub fn with_rel(mut self, rel: RelCode) -> Self {
+        self.rel = Some(rel);
+        self
+    }
+
+    /// `true` when `inst` branches to a target that a relocation decides.
+    fn reloc_branch(&self, addr: u32) -> bool {
+        self.rel
+            .as_ref()
+            .is_some_and(|r| r.branch_abs.contains_key(&addr) || r.branch_rt.contains_key(&addr))
     }
 
     pub fn with_switches(mut self, switches: HashMap<u32, (usize, u32)>) -> Self {
@@ -157,7 +190,7 @@ impl CodeGenerator {
             if (func_start..func_end).contains(&after) {
                 leaders.insert(after);
             }
-            if let Some(t) = Self::branch_target(inst) {
+            if let Some(t) = Self::branch_target(inst).filter(|_| !self.reloc_branch(inst.address)) {
                 if (func_start..func_end).contains(&t) {
                     leaders.insert(t);
                 }
@@ -197,6 +230,18 @@ impl CodeGenerator {
         code.push_str(&format!(
             "{ind}if gcrecomp_core::runtime::out_of_budget() {{ return Ok(Some(ctx.get_register(3))); }}\n"
         ));
+        // A REL function that uses a relocated value finds where its module is.
+        if let Some(r) = &self.rel {
+            if instructions
+                .iter()
+                .any(|i| r.imm.contains_key(&i.address) || r.branch_rt.contains_key(&i.address))
+            {
+                code.push_str(&format!(
+                    "{ind}let __rb = gcrecomp_core::runtime::rel::base(memory, 0x{:08X}u32);\n",
+                    r.static_base
+                ));
+            }
+        }
         code.push_str(&format!("{ind}let mut __blk: u32 = 0;\n"));
         code.push_str(&format!("{ind}let mut __steps: u64 = 0;\n"));
         code.push_str(&format!("{ind}loop {{\n"));
@@ -242,6 +287,15 @@ impl CodeGenerator {
                 } else if i == last && Self::is_branch(inst.raw) {
                     code.push_str(&self.emit_terminator(inst, bi, n, &block_of));
                     terminated = true;
+                } else if let Some(off) = self.rel.as_ref().and_then(|r| r.imm.get(&inst.address)) {
+                    let h = format!("r16(memory, __rb.wrapping_add(0x{off:X}u32))");
+                    match ppc::translate_imm(inst.raw, &h).or_else(|| ppc::translate(inst.raw, inst.address)) {
+                        Some(c) => code.push_str(&format!("{ind}{c}\n")),
+                        None => code.push_str(&format!(
+                            "{ind}gcrecomp_core::runtime::illegal(0x{:08X}u32, 0x{:08X}u32);\n",
+                            inst.address, inst.raw
+                        )),
+                    }
                 } else {
                     match ppc::translate(inst.raw, inst.address) {
                         Some(c) => code.push_str(&format!("{ind}{c}\n")),
@@ -343,9 +397,22 @@ impl CodeGenerator {
             }
         };
 
+        let rel_abs = self.rel.as_ref().and_then(|r| r.branch_abs.get(&inst.address)).copied();
+        let rel_rt = self.rel.as_ref().and_then(|r| r.branch_rt.get(&inst.address)).copied();
+        if let (18 | 16, Some(off)) = (raw >> 26, rel_rt) {
+            // Target in another REL: where the game's OSLink pointed the branch.
+            let t = format!("gcrecomp_core::runtime::rel::branch(memory, __rb.wrapping_add(0x{off:X}u32))");
+            return if lk {
+                wrap(format!("{} {next}", call(&t)))
+            } else {
+                wrap(format!("let _ = call_function_by_address({t}, ctx, memory); {ret}"))
+            };
+        }
         match raw >> 26 {
             18 | 16 => {
-                let target = if raw >> 26 == 18 {
+                let target = if let Some(t) = rel_abs {
+                    t
+                } else if raw >> 26 == 18 {
                     let disp = ((raw & 0x03FF_FFFC) as i32) << 6 >> 6;
                     if (raw >> 1) & 1 != 0 { disp as u32 } else { inst.address.wrapping_add(disp as u32) }
                 } else {
@@ -375,8 +442,15 @@ impl CodeGenerator {
                                 arms.push_str(&format!("0x{addr:08X}u32 => __blk = {tb}u32, "));
                             }
                         }
+                        // In a REL, CTR holds a run-time address (a relocated
+                        // jump table): match it as the recompile-time one.
+                        let ctr = if self.rel.is_some() {
+                            "gcrecomp_core::runtime::rel::to_static(memory, ctx.ctr)"
+                        } else {
+                            "ctx.ctr"
+                        };
                         wrap(format!(
-                            "match ctx.ctr {{ {arms}t => {{ let _ = call_function_by_address(t, ctx, memory); {ret} }} }}"
+                            "match {ctr} {{ {arms}t => {{ let _ = call_function_by_address(t, ctx, memory); {ret} }} }}"
                         ))
                     }
                 } else if lk {

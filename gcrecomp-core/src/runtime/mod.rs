@@ -4,6 +4,7 @@ pub mod hle;
 pub mod jmp;
 pub mod memory;
 pub mod ppc;
+pub mod rel;
 pub mod sdk;
 pub mod tools;
 
