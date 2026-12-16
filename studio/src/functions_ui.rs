@@ -801,7 +801,7 @@ impl App {
                 .map(|(i, v)| egui::pos2(rect.min.x + rect.width() * i as f32 / n as f32, rect.max.y - 3.0 - (rect.height() - 6.0) * v))
                 .collect();
             painter.add(egui::Shape::line(line, egui::Stroke::new(2.0_f32, OK)));
-            painter.text(rect.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("recompiled %, last {} updates", pts.len()), egui::FontId::proportional(10.0), DIM);
+            painter.text(rect.left_bottom() + egui::vec2(4.0, -2.0), egui::Align2::LEFT_BOTTOM, format!("recompiled %, last {} updates", pts.len()), egui::FontId::proportional(10.0), DIM);
         }
 
         // REL modules: how many of their functions have real names (Modules page).
