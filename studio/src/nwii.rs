@@ -459,6 +459,40 @@ fn keep_times(old: &Path, new: &Path, dir: &Path) -> usize {
     n
 }
 
+/// Generated .cpp files (names) in `export` that use GCC builtins.
+fn builtin_users(export: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(export)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "cpp"))
+                .filter(|e| fs::read(e.path()).is_ok_and(|b| b.windows(10).any(|w| w == b"__builtin_")))
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The CMake file included after `project()`: the runtime keeps its own
+/// main() (SDL_MAIN_HANDLED), and with MSVC the files that use GCC builtins
+/// get `compat` forced in (only those, so the others aren't rebuilt).
+fn windows_cmake(builtin_files: &[String], compat: &str) -> String {
+    let mut t = String::from(
+        "# Written by GCRecomp Studio: keep the runtime's own main() on Windows.\n\
+         set_source_files_properties(\"${CMAKE_SOURCE_DIR}/nWiiRuntime/src/core/main.cpp\"\n\
+         \x20   PROPERTIES COMPILE_DEFINITIONS SDL_MAIN_HANDLED)\n",
+    );
+    if !builtin_files.is_empty() {
+        t += "# GCC builtins (__builtin_bswap32...) in the generated code, for MSVC.\nif(MSVC)\n";
+        for f in builtin_files {
+            t += &format!("    set_source_files_properties(\"${{CMAKE_SOURCE_DIR}}/{f}\" PROPERTIES COMPILE_OPTIONS \"/FI{compat}\")\n");
+        }
+        t += "endif()\n";
+    }
+    t
+}
+
 /// cmake configure + build of export\ into build\, with the dependencies
 /// NWiiRecomp's own build already fetched (no new downloads).
 fn build_export(ctx: &Ctx, root: &Path, dir: &Path, name: &str) -> Result<(), String> {
@@ -467,14 +501,24 @@ fn build_export(ctx: &Ctx, root: &Path, dir: &Path, name: &str) -> Result<(), St
     // SDL.h renames main() to SDL_main on Windows, and the export doesn't link
     // SDL2main: the runtime's main.cpp gets SDL_MAIN_HANDLED instead (only that
     // file, so the generated code isn't rebuilt for it).
-    let fix = dir.join("studio-windows.cmake");
+    // The generated code uses GCC/Clang byte-swap builtins (lwbrx/stwbrx...),
+    // which MSVC doesn't have: a header forced into every file maps them to
+    // MSVC's _byteswap_* functions.
+    let compat = dir.join("studio-msvc-compat.h");
     fs::write(
-        &fix,
-        "# Written by GCRecomp Studio: keep the runtime's own main() on Windows.\n\
-         set_source_files_properties(\"${CMAKE_SOURCE_DIR}/nWiiRuntime/src/core/main.cpp\"\n\
-         \x20   PROPERTIES COMPILE_DEFINITIONS SDL_MAIN_HANDLED)\n",
+        &compat,
+        "/* Written by GCRecomp Studio: GCC byte-swap builtins for MSVC. */\n\
+         #pragma once\n\
+         #if defined(_MSC_VER) && !defined(__clang__)\n\
+         #include <stdlib.h>\n\
+         #define __builtin_bswap16 _byteswap_ushort\n\
+         #define __builtin_bswap32 _byteswap_ulong\n\
+         #define __builtin_bswap64 _byteswap_uint64\n\
+         #endif\n",
     )
     .map_err(|e| e.to_string())?;
+    let fix = dir.join("studio-windows.cmake");
+    fs::write(&fix, windows_cmake(&builtin_users(&dir.join("export")), &slash(&compat))).map_err(|e| e.to_string())?;
     let mut c = Command::new(&cm);
     c.args(["-S", "export", "-B", "build", "-A", "x64", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"])
         .arg(format!("-DCMAKE_PROJECT_{name}_INCLUDE={}", slash(&fix)))
@@ -500,6 +544,15 @@ fn build_export(ctx: &Ctx, root: &Path, dir: &Path, name: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msvc_gets_builtins_only_where_used() {
+        let t = windows_cmake(&["output_20.cpp".into()], "C:/x/studio-msvc-compat.h");
+        assert!(t.contains("SDL_MAIN_HANDLED"));
+        assert!(t.contains("if(MSVC)"));
+        assert!(t.contains("\"${CMAKE_SOURCE_DIR}/output_20.cpp\" PROPERTIES COMPILE_OPTIONS \"/FIC:/x/studio-msvc-compat.h\""));
+        assert!(!windows_cmake(&[], "c.h").contains("MSVC"));
+    }
 
     #[test]
     fn converts_dtk_symbols() {
